@@ -1,6 +1,6 @@
 ---
 title: "RAGFlow Go Ingestion 链路深度学习笔记"
-date: 2026-09-30
+date: 2026-12-17
 categories:
   - "RAG"
 tags:
@@ -9,7 +9,9 @@ tags:
   - "源码"
 ---
 
-> 基于对 `internal/parser`、`internal/ingestion`、`internal/rag` 等源码的逐文件精读整理而成。
+> 基于对 `internal/parser`、`internal/ingestion`、`internal/rag`、`internal/agentic_rag` 等源码的逐文件精读整理而成。
+>   
+> **源码版本**：RAGFlow `67f5d746b`（2026-12-17，tag `v1.0.0-rc1-2125`），校验用 worktree 位于 `D:/work/2026/ragflow-latest`（不改你的 `D:/work/2026/ragflow` 工作区）。2026-12-17 从 `fc578eabf`（2026-09-30）升级，跨 2080 提交；Agentic RAG 从「四档模式 + Eino 五阶段图 + slots 账本」整体重写为「ADK 单 Agent + YAML 模板 + 计量 ledger」，第九、十讲已按新版改写。全部 231 条 `文件:行号` 引用经 `verify_citations.py` 逐条对照该版本验证通过。
 >   
 > 阅读顺序即学习顺序：解析 → 分块 → 组件边界 → 任务编排 → 抽取 → 检索 → 知识编译/Agentic 检索。
 >   
@@ -66,7 +68,7 @@ flowchart TD
     end
     subgraph RET["检索层"]
         RS["RetrievalService.Search<br/>fulltext / vector / hybrid"] --> FU["Fusion 融合 + promoteChildren 子升父"]
-        FU --> AG["agentic-rag 多轮研究环"]
+        FU --> AG["Agentic RAG<br/>ADK ReAct 循环"]
     end
     PR --> F
     EX --> PO
@@ -88,7 +90,7 @@ flowchart TD
 >
 > 被追问细节时按讲次展开：第一至四讲（解析 / 分块 / 组件边界）→ 第五、六讲（编排 / 落库 / 派发）→ 第七讲（LLM 抽取与编译消费者）→ 第八讲（检索侧）→ 第九至十一讲（知识编译与 Agentic RAG 的原理与精讲）→ 第十二讲（演进史与参数速查）。
 >
-> 如果只记三条：**DB 是真相源（NATS 只是传输层）、编译产物 `available_int` 两段式可见性、routeSCA 记录优先于 verdict**。
+> 如果只记三条：**DB 是真相源（NATS 只是传输层）、编译产物 `available_int` 两段式可见性、Agentic RAG 已改为 ADK 单 Agent + YAML 模板 + 计量 ledger**（`internal/agentic_rag/agent.go:893-931`、`conf/agentic_rag.yaml:2`、`internal/agentic_rag/agent.go:601-670`）。
 >
 > 本页所有结论均摘自本文档各讲小结与正文，不引入文档之外的知识点；先记表，被追问再按「深入」列翻对应讲次。
 
@@ -111,8 +113,8 @@ flowchart TD
 | 11 | 编译产物怎么做到先隐形后可见？ | `available_int` 两段式：文档 pipeline 产出后 `markCompiledProductsHidden` 以 0 隐形入库，任务 COMPLETED 后数据集级 Consumer 合并转正为 1 才检索可见——防消费者与索引 refresh 赛跑读到不完整视图 | 第五、七讲 |
 | 12 | Extractor 和 KnowledgeCompiler 有什么区别？ | Extractor 是文档内组件（pipeline 图内，逐 chunk LLM 抽取，全图至多 1 个）；KnowledgeCompiler 是 dataset 级消费者（文档任务全部 COMPLETED 后才运行）——前者靠 per-chunk 缓存（key = 任务类型+模型ID+chunkID+系统提示词），后者靠 Claimer 认领防重复编译 | 第七讲 |
 | 13 | 混合检索怎么融合 BM25 和向量？ | `MatchTextExpr`（BM25 全文）+ `MatchDenseExpr`（`q_<dim>_vec` cosine + similarity 阈值）经 `FusionExpr` weighted_sum 融合（权重如 0.2,0.8，atan 归一化）；查询向量必须 `Query: true` 非对称编码；hybrid 无结果时用更低阈值重试 | 第八讲 |
-| 14 | Agentic RAG 的四档模式和五阶段图？ | 四档 low/medium/high/ultra（SCA 轮数 0/3/3/5，每查询 snippet –/6/8/10，ultra 多 graph_explore）；五阶段图 formalize_question → [planner → prefetch] → (rag_agent → draft → sca)* 研究环 → formalize_answer，一轮研究 = 3 次节点访问 | 第九、十讲 |
-| 15 | routeSCA 靠什么决定要不要再来一轮？ | 由记录决定：unresolved slots ∪ gaps 非空 ∧ `LastRoundNew>0` 就来一轮——即使 reviewer 说 SUFFICIENT（verdict 只是一票）；NoProgress（选中视图 hash 不变）则关闭；枚举型问题硬限 2 轮 | 第九、十讲 |
+| 14 | 新版 Agentic RAG 的架构是什么？ | **单个 ADK `ChatModelAgent` + `Runner` 驱动 ReAct 循环**：模板按 ID 精确解析（默认 `smart-reasoning`，空/未知 id 硬失败），三本 ledger 只计量不裁决（`internal/agentic_rag/agent.go:893-931`、`conf/agentic_rag.yaml:2`、`internal/agentic_rag/config.go:188-207`、`internal/agentic_rag/agent.go:601-670`） | 第九、十讲 |
+| 15 | 停止判定怎么做？ | **五条**：模型不再调工具即停（`internal/agentic_rag/agent.go:1007-1013`）→ `MaxIterations=120`（`internal/agentic_rag/agent.go:154`）→ 15min/500k 预算（`internal/service/agentic_pipeline.go:43,77`）→ 编译证据预探针命中直接答、整轮跳过（`internal/agentic_rag/agent.go:783-828`、`internal/agentic_rag/compiled_evidence.go:607`）→ prompt 停止条件（`conf/agentic_rag.yaml:44`） | 第九、十讲 |
 | 16 | 编译产物和证据是什么关系？ | 编译产物是导航索引不是答案本体：CompiledExpander 命中普通 chunk 后用问题向量查产物行，命中行带 `source_chunk_ids`，顺链把指向的原始 chunk 拉进证据集——组稿引用仍指向原文，保引用可溯 | 第九、十讲 |
 
 ### 易错点与面试坑
@@ -161,7 +163,7 @@ flowchart TD
 | wiki 数据集级合并阈值 0.85 | 跨文档同实体页 KNN 相似判据，过线 UPDATE 合并贡献 | 第九讲 |
 | hybrid 融合权重 0.2,0.8 | FusionExpr weighted_sum，atan 归一化 | 第八讲 |
 | ES keyword 32766 字节 | 超限按 UTF-8 字符边界截断，防非法 UTF-8 | 第五讲 |
-| ActionMaxTurns=8 / 一轮研究 = 3 visits | rag_agent 工具循环上限 / 节点访问预算计量单位 | 第九、十讲 |
+| MaxIterations=120 | ADK ReAct 循环上限（显式入参 > 环境变量 > 默认，钳到 ≥1，`internal/agentic_rag/agent.go:154,159-168`） | 第九、十讲 |
 | RunTracker / chunkcache TTL 7 天 | 终态标记与缓存孤儿条目存活期 | 第五讲 |
 | consumeLoop 1s 拉取超时 + 1s 退避 | 派发循环的节奏控制 | 第六讲 |
 | 检索腿向量权重 hybrid 0.3 / vector 1.0 / bm25 0.0 | agentic 三工具的向量权重 | 第八、十讲 |
@@ -170,7 +172,7 @@ flowchart TD
 | `delimiters` = `\n ! ? ; 。 ； ！ ？` | general 模板默认分隔符 | 第十二讲 |
 | `search_method=["embedding","full_text"]` | Tokenizer 双路产出开关（不含 full_text 则不产全文 token） | 第十二讲 |
 | `tree_order` = level-0 簇的平均 chunk 数 | RAPTOR 的「阶」（类比 B+ 树） | 第九、十一讲 |
-| 四档 session 轮次 4/8/8/10 | low/medium/high/ultra 的会话轮次上限 | 第九、十讲 |
+| 预算 15min / 500k / 默认模板 `smart-reasoning` | 墙钟超时（`internal/service/agentic_pipeline.go:43`）/ token 上限（`internal/service/agentic_pipeline.go:77`）/ 模板 ID（`internal/service/agentic_pipeline.go:49`） | 第九、十讲 |
 | ingestor 并发 `RAGFLOW_INGESTOR_MAX_CONCURRENT_WORKERS` | worker 池大小 = 消费并发上限 | 第十二讲 |
 
 ---
@@ -379,104 +381,104 @@ Parser 组件把任意格式规范化成 `output_format="json"` 的结构化 sec
 
 | 借用函数                         | chunk 包位置                  | 本组件消费点                                  |
 | ---------------------------- | -------------------------- | ---------------------------------------- |
-| `chunk.ParseDelimiterField`  | `internal/parser/chunk/delim.go:45`  | legacy 单字符串 delimiter 拆分（`general.go:111`） |
-| `chunk.CompileDelimiterPatternList` | `internal/parser/chunk/delim.go:120` | 主/子分隔符正则编译（`common.go:99`、`token.go:1864`） |
-| `chunk.HasCustomDelimiterList` | `internal/parser/chunk/delim.go:173` | 反引号自定义分隔符检测（`token.go:1803`）        |
+| `chunk.ParseDelimiterField`  | `internal/parser/chunk/delim.go:45`  | legacy 单字符串 delimiter 拆分（`internal/ingestion/component/chunker/general.go:116`） |
+| `chunk.CompileDelimiterPatternList` | `internal/parser/chunk/delim.go:120` | 主/子分隔符正则编译（`internal/ingestion/component/chunker/common.go:103`、`internal/ingestion/component/chunker/token.go:1864`） |
+| `chunk.HasCustomDelimiterList` | `internal/parser/chunk/delim.go:173` | 反引号自定义分隔符检测（`internal/ingestion/component/chunker/token.go:1852`）        |
 
 ### 构造与注册
 
-- **登记**：`init()` 调 `MustRegisterChunker(ComponentNameGeneralChunker)`（`general.go:1212`），组件名常量在 `general.go:44`；`MustRegisterChunker` 把工厂包进 `imageUploadDecorator`（`register.go:50`），所以每个 chunker 出品都自动带上「写 chunk id + 图片上传」尾巴。
-- **工厂分发**：`newChunkerByName` 按 DSL 名路由到 `NewGeneralChunker`（`common.go:63`）。
-- **参数**：`generalChunkerParam`（`general.go:48`）六个字段——`ChunkTokenSize / Delimiters / OverlappedPercent / ChildrenDelimiters / TableContextSize / ImageContextSize`；`Defaults()` 给 `ChunkTokenSize=512`、`Delimiters=["\n"]`（`general.go:57`，生产 general 模板会用 DSL 覆盖成更全的集合，见第十二讲参数总表）；`Update()`（`general.go:65`）容忍 canonical 列表与 legacy Python 单字符串两种 delimiter 形态（`normalizeGeneralDelimiterValue`，`general.go:97`：字符串按 rune 炸开、反引号包裹的 token 保持整体）；`table/image_context_size` 钳到 `>= 0`（`general.go:87`）；`Validate()` 只校验 `ChunkTokenSize >= 0`（`general.go:129`）。
+- **登记**：`init()` 调 `MustRegisterChunker(ComponentNameGeneralChunker)`（`internal/ingestion/component/chunker/general.go:1659`），组件名常量在 `internal/ingestion/component/chunker/general.go:1660`；`MustRegisterChunker` 把工厂包进 `imageUploadDecorator`（`internal/ingestion/component/chunker/register.go:54`），所以每个 chunker 出品都自动带上「写 chunk id + 图片上传」尾巴。
+- **工厂分发**：`newChunkerByName` 按 DSL 名路由到 `NewGeneralChunker`（`internal/ingestion/component/chunker/common.go:68`）。
+- **参数**：`generalChunkerParam`（`internal/ingestion/component/chunker/general.go:53`）六个字段——`ChunkTokenSize / Delimiters / OverlappedPercent / ChildrenDelimiters / TableContextSize / ImageContextSize`；`Defaults()` 给 `ChunkTokenSize=512`、`Delimiters=["\n"]`（`internal/ingestion/component/chunker/general.go:62`，生产 general 模板会用 DSL 覆盖成更全的集合，见第十二讲参数总表）；`Update()`（`internal/ingestion/component/chunker/general.go:70`）容忍 canonical 列表与 legacy Python 单字符串两种 delimiter 形态（`normalizeGeneralDelimiterValue`，`internal/ingestion/component/chunker/general.go:102`：字符串按 rune 炸开、反引号包裹的 token 保持整体）；`table/image_context_size` 钳到 `>= 0`（`internal/ingestion/component/chunker/general.go:92`）；`Validate()` 只校验 `ChunkTokenSize >= 0`（`internal/ingestion/component/chunker/general.go:134`）。
 
 ### Invoke：执行入口与五策略路由
 
-`Invoke`（`general.go:140`）三步：
+`Invoke`（`internal/ingestion/component/chunker/general.go:150`）三步：
 
-1. `decodeChunkerFromUpstream`（`token.go:246`）：`Marshal→Unmarshal` 往返把 `map[string]any` 重建为 `schema.ChunkerFromUpstream`（`schema/chunker.go:52`）——json tag 即线协议（第四讲）。
-2. `file_type` 解析：显式 `file_type` 优先，缺失时从 `name` 扩展名推断并 Warn（`general.go:145`，`inferGeneralFileType` 在 `general.go:199`）；未知类型 Debug 记一笔后走 text 兜底（`general.go:156`，已知集合 `isKnownGeneralFileType` 在 `general.go:208`）。
-3. `generalStrategyForFileType`（`general.go:184`）按扩展名选五条分支之一：
+1. `decodeChunkerFromUpstream`（`internal/ingestion/component/chunker/token.go:200`）：`Marshal→Unmarshal` 往返把 `map[string]any` 重建为 `schema.ChunkerFromUpstream`（`internal/ingestion/component/schema/chunker.go:51`）——json tag 即线协议（第四讲）。
+2. `file_type` 解析：显式 `file_type` 优先，缺失时从 `name` 扩展名推断并 Warn（`general.go:145`，`inferGeneralFileType` 在 `internal/ingestion/component/chunker/general.go:204`）；未知类型 Debug 记一笔后走 text 兜底（`internal/ingestion/component/chunker/general.go:161`，已知集合 `isKnownGeneralFileType` 在 `internal/ingestion/component/chunker/general.go:213`）。
+3. `generalStrategyForFileType`（`internal/ingestion/component/chunker/general.go:189`）按扩展名选五条分支之一：
 
 | 策略                        | file_type    | 入口                       | 媒体屏障态度              |
 | ------------------------- | ------------ | ------------------------ | -------------------- |
-| `generalStrategyPDF`      | pdf          | `chunkPDF`（`general.go:219`） | 硬：media 单元强制 flush body |
-| `generalStrategyDOCX`     | docx         | `chunkDOCX`（`general.go:378`） | 软：文本合并目标穿越 media 保留  |
-| `generalStrategyMarkdown` | md           | `chunkMarkdown`（`general.go:591`） | 图片是块附件，参与文本合并      |
-| `generalStrategySpreadsheet` | xls/xlsx/csv | `chunkSpreadsheet`（`general.go:840`） | 表格按 token 预算切子表     |
-| `generalStrategyText`     | 其余全部        | `chunkGeneral`（`general.go:926`） | 硬屏障                 |
+| `generalStrategyPDF`      | pdf          | `chunkPDF`（`internal/ingestion/component/chunker/general.go:224`） | 硬：media 单元强制 flush body |
+| `generalStrategyDOCX`     | docx         | `chunkDOCX`（`internal/ingestion/component/chunker/general.go:426`） | 软：文本合并目标穿越 media 保留  |
+| `generalStrategyMarkdown` | md           | `chunkMarkdown`（`internal/ingestion/component/chunker/general.go:756`） | 图片是块附件，参与文本合并      |
+| `generalStrategySpreadsheet` | xls/xlsx/csv | `chunkSpreadsheet`（`internal/ingestion/component/chunker/general.go:1083`） | 表格按 token 预算切子表     |
+| `generalStrategyText`     | 其余全部        | `chunkGeneral`（`internal/ingestion/component/chunker/general.go:1188`） | 硬屏障                 |
 
 ### chunkGeneral：文本主路径（naive_merge 移植）
 
 `chunkGeneral`（`general.go:926`）四步，是其余分支的母版：
 
-1. `splitGeneralUnits`（`general.go:1114`）：`normalizeGeneralNewlines` 统一换行（`general.go:1139`）后，用主 delim 正则切 text 单元——注意 `splitByDelim(text, pattern, false)` 是 **drop 模式**，分隔符被丢弃（`common.go:116` 的双模语义：keepDelim=false 镜像 Python `_split_text_by_pattern` 的丢分隔符行为）。
+1. `splitGeneralUnits`（`general.go:1114`）：`normalizeGeneralNewlines` 统一换行（`internal/ingestion/component/chunker/general.go:1528`）后，用主 delim 正则切 text 单元——注意 `splitByDelim(text, pattern, false)` 是 **drop 模式**，分隔符被丢弃（`internal/ingestion/component/chunker/common.go:116` 的双模语义：keepDelim=false 镜像 Python `_split_text_by_pattern` 的丢分隔符行为）。
 2. **`"\n"` 前缀预算技巧**（`general.go:944`）：非自定义分隔符时，每个 text 单元按 `tokenizeStr("\n"+text)` 计 token——Python naive_merge 计数时给每个 delimiter 原子前缀了换行，这是预算细节而非内容，不带它 BPE 计数会漂移、软阈值边界不一致。
 3. `mergeGeneralUnits`（`general.go:961`）：**OVER_CAP 策略**——当前块 token 数 ≤ `target×(100-overlapped_percent)/100` 才继续吞下一个单元，吞入本身可以越过 target；`count > target` 的超大单元**保持 indivisible** 独立成块（`general.go:981`，不硬切，留给 embedding 层截断）；自定义分隔符存在时整步跳过（`general.go:940`）——反引号分隔符 = 关闭 token 合并（复习卡第 5 条）。
 4. `finalizeGeneralChunks`（`general.go:1144`，见下文总装线）。
 
 ### 四条格式分支的差异
 
-- **PDF（`chunkPDF`，`general.go:219`）**：`splitGeneralUnits` → `sortPDFUnits`（`general.go:282`：把连续「有坐标」的 run 按 `(page, top, left)` 排成物理阅读序，无坐标单元是不可移动的屏障——比较器 `pdfPosRowLess` 在 `group.go:362`，取首行坐标的 `firstPositionRow` 在 `manual.go:183`）→ `attachGeneralMediaContext` → 主体循环：text 单元攒进 `body`，遇到 media 单元**先 flush 再原样落一块**（`general.go:249`，硬屏障）→ `cropImageChunks` 按需裁图 → `finalizeGeneralChunks` → `attachPDFOutline`（`general.go:341`：把 `file.Extra["outline"]` 挂到第一个 chunk 的 `__outline__`）。media 缺位置元数据时 Warn 降级（`general.go:235`）。
+- **PDF（`chunkPDF`，`general.go:219`）**：`splitGeneralUnits` → `sortPDFUnits`（`general.go:282`：把连续「有坐标」的 run 按 `(page, top, left)` 排成物理阅读序，无坐标单元是不可移动的屏障——比较器 `pdfPosRowLess` 在 `internal/ingestion/component/chunker/group.go:461`，取首行坐标的 `firstPositionRow` 在 `manual.go:183`）→ `attachGeneralMediaContext` → 主体循环：text 单元攒进 `body`，遇到 media 单元**先 flush 再原样落一块**（`general.go:249`，硬屏障）→ `cropImageChunks` 按需裁图 → `finalizeGeneralChunks` → `attachPDFOutline`（`internal/ingestion/component/chunker/general.go:389`：把 `file.Extra["outline"]` 挂到第一个 chunk 的 `__outline__`）。media 缺位置元数据时 Warn 降级（`internal/ingestion/component/chunker/general.go:248`）。
 - **DOCX（`chunkDOCX`，`general.go:378`）**：`mergeDOCXUnits`（`general.go:406`）镜像 Python `naive_merge_docx`——`previousText` 指针**不被 media 单元重置**，后面的段落可以续接更早的文本块，media 留在原始输出位（软屏障）；自定义分隔符时每个 text 单元独立成块（`general.go:422`）；随后单独调 `applyGeneralOverlap`（`general.go:394`）。
-- **Markdown（`chunkMarkdown`，`general.go:591`）**：`splitMarkdownUnits`（`general.go:616`）保留 parser 的 `ck_type`（标题识别依赖它）；`mergeMarkdownUnits`（`general.go:646`）两条特例——heading 单元强制开新块（`general.go:701`），短标题（<50 token，`isShortMarkdownHeading` 在 `general.go:746`）强制与下一单元合并；图片是**块附件**：`mergeMarkdownImagesChecked`（`general.go:777`）把两个 base64 图纵向拼成一张（限 8192px / 32M 像素，`general.go:772`），失败则保留前者、放弃合并。
+- **Markdown（`chunkMarkdown`，`general.go:591`）**：`splitMarkdownUnits`（`general.go:616`）保留 parser 的 `ck_type`（标题识别依赖它）；`mergeMarkdownUnits`（`general.go:646`）两条特例——heading 单元强制开新块（`general.go:701`），短标题（<50 token，`isShortMarkdownHeading` 在 `internal/ingestion/component/chunker/general.go:993`）强制与下一单元合并；图片是**块附件**：`mergeMarkdownImagesChecked`（`internal/ingestion/component/chunker/general.go:1314`）把两个 base64 图纵向拼成一张（限 8192px / 32M 像素，`internal/ingestion/component/chunker/general.go:1015`），失败则保留前者、放弃合并。
 - **Spreadsheet（`chunkSpreadsheet`，`general.go:840`）**：先挂 media context，再对严格 HTML 表格走 `splitSpreadsheetTable`（`general.go:878`）：`splitLargeHTMLTable`（`table_split.go:70`）按 token 预算切子表、每个子表复制 caption + 表头；**行对齐的 positions 矩阵随子表切片**（`general.go:894` 的 aligned 校验：矩阵行数 = headerRows + 末 range end 且每行 5 字段，对不齐就丢 positions 也不指全表）；装得下的表整块直通（`general.go:880`）。
 
 ### token 预算：chunk_token_size=512 的口径
 
-- 统一入口 `tokenizeStr` → `tokenizer.NumTokensFromString`（`common.go:219`；`internal/tokenizer/tokenizer.go:609`）：**cl100k_base BPE**，与 Python `num_tokens_from_string` 同口径；BPE 表缺失**直接 panic** 不返回 0（`tokenizer.go:615`）——返回 0 会让所有预算「恰好放得下」，是静默腐败模式。
-- 单元 token 数优先信 `TKNums` 字段、缺失才现算（`generalUnitTokens`，`general.go:1020`）；合并时做加法（`mergeGeneralChunk`，`general.go:1032`）；`finalizeGeneralChunks` 末尾对成品**全量重算**（`general.go:1160`）——TKNums 永远描述 chunk 当前携带的正文（`setChunkText` 的约定，`common.go:226`）。
-- 512 的默认值与 Python 对齐（`TokenChunkerParam.Defaults`，`schema/chunker.go:214`）；第十二讲参数总表里 general 模板即 `chunk_token_size=512`、`overlapped_percent=0`。
+- 统一入口 `tokenizeStr` → `tokenizer.NumTokensFromString`（`internal/ingestion/component/chunker/common.go:269`；`internal/tokenizer/tokenizer.go:779`）：**cl100k_base BPE**，与 Python `num_tokens_from_string` 同口径；BPE 表缺失**直接 panic** 不返回 0（`internal/ingestion/component/tokenizer.go:705`）——返回 0 会让所有预算「恰好放得下」，是静默腐败模式。
+- 单元 token 数优先信 `TKNums` 字段、缺失才现算（`generalUnitTokens`，`general.go:1020`）；合并时做加法（`mergeGeneralChunk`，`internal/ingestion/component/chunker/general.go:1326`）；`finalizeGeneralChunks` 末尾对成品**全量重算**（`internal/ingestion/component/chunker/general.go:1594`）——TKNums 永远描述 chunk 当前携带的正文（`setChunkText` 的约定，`internal/ingestion/component/chunker/common.go:276`）。
+- 512 的默认值与 Python 对齐（`TokenChunkerParam.Defaults`，`internal/ingestion/component/schema/chunker.go:181`）；第十二讲参数总表里 general 模板即 `chunk_token_size=512`、`overlapped_percent=0`。
 - 对比第二讲：`chunk` 包 length 策略的 256 是 **rune** 口径，这里 512 是 **BPE token** 口径——同一个数字在不同引擎里含义不同。
 
 ### 母子块：children_delimiters
 
 `finalizeGeneralChunks`（`general.go:1144`）三段总装：
 
-1. **清洗**：`removeTag`（`group.go:353`，剥 `@@page\t...##` 位置标签）后丢空块——但 `Image == "" && ImgID == "" && text` 全空的媒体块必须保留有 `ImgID` 的（`general.go:1153`）：流式裁剪上传已把图传上 MinIO，丢块 = 孤儿对象。
-2. **母子切分** `splitGeneralChildren`（`general.go:1169`）：对 text 块按 children delim 再切，**分隔符保留附着前一段**（`splitKeepingGeneralDelimiter`，`general.go:1193`——与 TokenChunker 的 lossless 契约一致），母 chunk 全文去 `\n` 前缀后写进每个子块的 `Mom` 字段。检索时子块命中可升母块回填上下文（第八讲 promoteChildren）。
+1. **清洗**：`removeTag`（`internal/ingestion/component/chunker/group.go:452`，剥 `@@page\t...##` 位置标签）后丢空块——但 `Image == "" && ImgID == "" && text` 全空的媒体块必须保留有 `ImgID` 的（`general.go:1153`）：流式裁剪上传已把图传上 MinIO，丢块 = 孤儿对象。
+2. **母子切分** `splitGeneralChildren`（`general.go:1169`）：对 text 块按 children delim 再切，**分隔符保留附着前一段**（`splitKeepingGeneralDelimiter`，`internal/ingestion/component/chunker/general.go:1640`——与 TokenChunker 的 lossless 契约一致），母 chunk 全文去 `\n` 前缀后写进每个子块的 `Mom` 字段。检索时子块命中可升母块回填上下文（第八讲 promoteChildren）。
 3. 全量重算 TKNums（`general.go:1160`）。
 
 ### 表格/图片上下文：table_context_size / image_context_size
 
 - `attachGeneralMediaContext`（`general.go:438`）：table 用 `TableContextSize`、image 用 `ImageContextSize` 预算，`<= 0` 关闭。
-- `collectGeneralMediaContext`（`general.go:455`）：从媒体单元向上下两个方向逐单元漫游，每单元 `tokenizeStr` 计数，budget 耗尽即停；跨电子表格边界停止（`generalMediaContextCrossesSpreadsheetBoundary`，`general.go:525`：不同 sheet 的表不互相贡献上下文）。
-- `takeContextSentences`（`general.go:541`）：**句子是上下文窗口的最小切割单位**——按 `contextSentencePattern`（`general.go:46`）切句，从某一端整句整句取到达标，最后一句可以超预算；无句边界的文本整体返回。general 与 token 两个 chunker 共用（注释见 `general.go:540`）。
-- 上下文贡献源 `generalContextSourceText`（`general.go:498`）：text 单元贡献正文；**只有电子表格**的表格段贡献数据行单元格文本（表头不贡献）；PDF/DOCX 的 table 项无身份标识，不贡献。
-- **折叠时机**：上下文不随 `ContextAbove/ContextBelow` 字段流出，`chunkOutputs` → `materializeMediaContext`（`common.go:316`）按 Python 的 `context_above + text + context_below` 顺序折进正文再清字段（`schema.ContextualText`，`schema/chunk_types.go:274`）——折进来的上下文会进 chunk id（`canonicalChunkText`，`common.go:282`），与 Python 的 id 口径一致。
+- `collectGeneralMediaContext`（`general.go:455`）：从媒体单元向上下两个方向逐单元漫游，每单元 `tokenizeStr` 计数，budget 耗尽即停；跨电子表格边界停止（`generalMediaContextCrossesSpreadsheetBoundary`，`internal/ingestion/component/chunker/general.go:713`：不同 sheet 的表不互相贡献上下文）。
+- `takeContextSentences`（`general.go:541`）：**句子是上下文窗口的最小切割单位**——按 `contextSentencePattern`（`internal/ingestion/component/chunker/general.go:51`）切句，从某一端整句整句取到达标，最后一句可以超预算；无句边界的文本整体返回。general 与 token 两个 chunker 共用（注释见 `internal/ingestion/component/chunker/general.go:728`）。
+- 上下文贡献源 `generalContextSourceText`（`internal/ingestion/component/chunker/general.go:671`）：text 单元贡献正文；**只有电子表格**的表格段贡献数据行单元格文本（表头不贡献）；PDF/DOCX 的 table 项无身份标识，不贡献。
+- **折叠时机**：上下文不随 `ContextAbove/ContextBelow` 字段流出，`chunkOutputs` → `materializeMediaContext`（`internal/ingestion/component/chunker/common.go:464`）按 Python 的 `context_above + text + context_below` 顺序折进正文再清字段（`schema.ContextualText`，`internal/ingestion/component/schema/chunk_types.go:387`）——折进来的上下文会进 chunk id（`canonicalChunkText`，`internal/ingestion/component/chunker/common.go:346`），与 Python 的 id 口径一致。
 
 ### overlap：overlapped_percent
 
-- 输入规范化 `schema.NormalizeOverlappedPercent`（`schema/chunker.go:269`）：接受 `[0,1)` 小数或 `[0,90]` 百分比，统一钳到 `[0,90]` 整数百分比（镜像 Python `common/float_utils.py`）。
+- 输入规范化 `schema.NormalizeOverlappedPercent`（`internal/ingestion/component/schema/chunker.go:240`）：接受 `[0,1)` 小数或 `[0,90]` 百分比，统一钳到 `[0,90]` 整数百分比（镜像 Python `common/float_utils.py`）。
 - 合并阈值随之缩放：`threshold = target × (100 - overlapped_percent) / 100`（`general.go:963`）——overlap 越大，块越早封版。
-- 前缀计算 `computeOverlapPrefix`（`token.go:403`）：`removeTag` 后按 rune 尾部比例切（`overlapCut`，`token.go:387`），`joinGeneralOverlapText`（`general.go:1101`）拼回时避免分隔符重复。PDF/文本路径在 merge 内部统一过 `applyGeneralOverlap`（`general.go:1077`，merge 末尾调用见 `general.go:995`），DOCX 在 merge 后单独调用（`general.go:394`），Markdown 在 merge 循环内联处理（`general.go:717`）。
+- 前缀计算 `computeOverlapPrefix`（`internal/ingestion/component/chunker/token.go:348`）：`removeTag` 后按 rune 尾部比例切（`overlapCut`，`internal/ingestion/component/chunker/token.go:332`），`joinGeneralOverlapText`（`internal/ingestion/component/chunker/general.go:1431`）拼回时避免分隔符重复。PDF/文本路径在 merge 内部统一过 `applyGeneralOverlap`（`general.go:1077`，merge 末尾调用见 `general.go:995`），DOCX 在 merge 后单独调用（`general.go:394`），Markdown 在 merge 循环内联处理（`internal/ingestion/component/chunker/general.go:962`）。
 
 ### 图片裁剪上传：pdfcrop + image_upload
 
-- **按需重开 PDF**：Parser 只转发 `doc_id/bucket/path` 存储引用（第四讲），`newPDFEngineFromUpstream`（`pdfcrop_cgo.go:40`）在 chunker 侧重新拉字节开原生引擎；非 PDF（文件头非 `%PDF-`）或无引用返回 nil engine = 不裁（best-effort，`pdfcrop_cgo.go:60`）。
-- **裁剪** `cropImageChunks`（`pdfcrop_cgo.go:98`）：image/table 块裁媒体区、带 positions 的 text 块渲染文本预览（Python `restore_pdf_text_previews`，`needsCrop` 在 `pdfcrop_cgo.go:252`）；LRU 页缓存保证同页只渲染一次（`pdfcrop_pagecache.go`），裁剪并发 `cropConcurrency` 默认 `GOMAXPROCS/3`（`pdfcrop_cgo.go:73`，crop 要与 tokenizer/上传/抽取抢核）；空文本媒体块直接跳过（`pdfcrop_cgo.go:141`：剪了也没人要，还省一次 pdfium 渲染）。
-- **流式上传**：裁出 PNG 立刻按 `canonicalChunkID`（`common.go:295`）为 key 传 MinIO、写 `ImgID`、清 `Image`（`pdfcrop_cgo.go:202`）——峰值内存只有一个 chunk 的图；失败不炸，留给装饰器批传兜底（幂等：有 `img_id` 就跳过，`image_upload.go:87`）。
+- **按需重开 PDF**：Parser 只转发 `doc_id/bucket/path` 存储引用（第四讲），`newPDFEngineFromUpstream`（`internal/ingestion/component/chunker/pdfcrop_cgo.go:69`）在 chunker 侧重新拉字节开原生引擎；非 PDF（文件头非 `%PDF-`）或无引用返回 nil engine = 不裁（best-effort，`internal/ingestion/component/chunker/pdfcrop_cgo.go:89`）。
+- **裁剪** `cropImageChunks`（`internal/ingestion/component/chunker/pdfcrop_cgo.go:147`）：image/table 块裁媒体区、带 positions 的 text 块渲染文本预览（Python `restore_pdf_text_previews`，`needsCrop` 在 `pdfcrop_cgo.go:252`）；LRU 页缓存保证同页只渲染一次（`pdfcrop_pagecache.go`），裁剪并发 `cropConcurrency` 默认 `GOMAXPROCS/3`（`pdfcrop_cgo.go:73`，crop 要与 tokenizer/上传/抽取抢核）；空文本媒体块直接跳过（`pdfcrop_cgo.go:141`：剪了也没人要，还省一次 pdfium 渲染）。
+- **流式上传**：裁出 PNG 立刻按 `canonicalChunkID`（`internal/ingestion/component/chunker/common.go:295`）为 key 传 MinIO、写 `ImgID`、清 `Image`（`internal/ingestion/component/chunker/pdfcrop_cgo.go:245`）——峰值内存只有一个 chunk 的图；失败不炸，留给装饰器批传兜底（幂等：有 `img_id` 就跳过，`internal/ingestion/component/chunker/image_upload.go:124`）。
 - **装饰器批传**：`imageUploadDecorator.Invoke`（`register.go:66`）先截断 debug chunk 帽（`register.go:84`）→ 补写 `ck["id"]`（`register.go:103`）→ `uploadChunkImages`（`image_upload.go:68`）逐块上传；并发信号量默认 10（`MAX_CONCURRENT_MINIO`，`image_upload.go:40`）；debug 模式无 kb_id 直接删裸字节（`register.go:123`）。
 
 ### 位置信息：positions
 
 - 位置矩阵是 `[page, left, right, top, bottom]` 五元组数组：parser 以 `@@...##` 标签形式混在文本里，也有结构化 `pdf_positions/positions` 字段（`firstPositionRow` 先读前者再回落后者，`manual.go:183`）。
-- **合并去重**：`mergeGeneralPositions`（`general.go:1067`）→ `mergePositionMatrix`（`group.go:378`）：多矩阵按 `(page, top, left)` 排序去重，文本合并时位置随行合并。
+- **合并去重**：`mergeGeneralPositions`（`internal/ingestion/component/chunker/general.go:1374`）→ `mergePositionMatrix`（`internal/ingestion/component/chunker/group.go:378`）：多矩阵按 `(page, top, left)` 排序去重，文本合并时位置随行合并。
 - **PDF 重排**：`sortPDFUnits`（上文）把连续有坐标 run 排成物理阅读序——双栏 PDF 的解析顺序 ≠ 阅读顺序，这一步修复。
-- **切分布局框**：`slicePositionsByTextRatio`（`positions_slice.go:60`）按文本垂直比例切 bbox，子块截图只裁自己那段；电子表格子表则整行切片（`general.go:911`）。
-- **排序比较器**：`pdfPosRowLess`（`group.go:362`）按 `(page, top, left)` 即 index 0/3/1；ManualChunker 的物理排序复用同一比较器（`manual.go:149`）。
+- **切分布局框**：`slicePositionsByTextRatio`（`internal/ingestion/component/chunker/positions_slice.go:37`）按文本垂直比例切 bbox，子块截图只裁自己那段；电子表格子表则整行切片（`internal/ingestion/component/chunker/general.go:1163`）。
+- **排序比较器**：`pdfPosRowLess`（`internal/ingestion/component/chunker/group.go:362`）按 `(page, top, left)` 即 index 0/3/1；ManualChunker 的物理排序复用同一比较器（`internal/ingestion/component/chunker/manual.go:159`）。
 
 ### 与其他 chunker 的共性
 
-包内 10 个 chunker 变体（构造器：`general.go:120`、`token.go:143`、`one.go:56`、`title.go:739`、`group.go:513`、`hierarchy.go:288`、`manual.go:63`、`qa.go:71`、`table.go:58`、`page.go:58`）共享同一套骨架：
+包内 10 个 chunker 变体（构造器：`internal/ingestion/component/chunker/general.go:125`、`token.go:143`、`internal/ingestion/component/chunker/one.go:54`、`internal/ingestion/component/chunker/title.go:775`、`internal/ingestion/component/chunker/group.go:724`、`internal/ingestion/component/chunker/hierarchy.go:305`、`manual.go:63`、`internal/ingestion/component/chunker/qa.go:70`、`internal/ingestion/component/chunker/table.go:99`、`internal/ingestion/component/chunker/page.go:67`）共享同一套骨架：
 
 | 共性                          | 位置                           | 说明                                       |
 | --------------------------- | ---------------------------- | ---------------------------------------- |
 | `ChunkerInputs/Outputs`     | `register.go:133/151`        | 静态输入输出描述，所有变体一致                        |
-| `decodeChunkerFromUpstream` | `token.go:246`               | 除 title 家族（`manual.go:109` 走 `extractLineRecords`）外的统一解码入口 |
-| `emptyOutputs/chunkOutputs` | `common.go:244/262`          | 空产物与标准产物（`output_format="chunks"` + chunks） |
-| delim 编译                     | `common.go:98`、`token.go:1863` | 主/子分隔符都委托 chunk 包                        |
+| `decodeChunkerFromUpstream` | `internal/ingestion/component/chunker/token.go:246`               | 除 title 家族（`internal/ingestion/component/chunker/manual.go:111` 走 `extractLineRecords`）外的统一解码入口 |
+| `emptyOutputs/chunkOutputs` | `internal/ingestion/component/chunker/common.go:294/262`          | 空产物与标准产物（`output_format="chunks"` + chunks） |
+| delim 编译                     | `internal/ingestion/component/chunker/common.go:102`、`internal/ingestion/component/chunker/token.go:1863` | 主/子分隔符都委托 chunk 包                        |
 | `cropImageChunks`           | `pdfcrop_cgo.go:98`          | 按需裁图 + 页缓存 + 流式上传，general/token/title 家族共用 |
-| `imageUploadDecorator`      | `register.go:62`             | 每个组件注册时自动包裹                            |
+| `imageUploadDecorator`      | `internal/ingestion/component/chunker/register.go:66`             | 每个组件注册时自动包裹                            |
 
 分工差异：**TokenChunker** 面向纯文本、delimiter 保 lossless（keepDelim=true）；**GeneralChunker** 兼容 Python naive 语义、delimiter 丢弃（keepDelim=false）、按 file_type 分五策略；**Title/Group/Hierarchy/Manual** 走标题层级分组（`chunkFromRecords`，`manual.go:120` 与 group 共享）；**QA/One/Table/Page** 是形态特化（问答对、单块、表格、按页）。
 
@@ -881,7 +883,7 @@ e.SetKnowledgeCompileConcurrency(n)                 // 并发度
 
 ### 7.3 检索侧对编译产物的处理
 
-- 基础检索**默认排除** compile_kwd 行（`ExcludeCompiled`，镜像 Python hybrid_search）；`use_compiled` 控制单独的扩展步骤（agentic-rag 的 tool_executor）。
+- 基础检索**默认排除** compile_kwd 行（`ExcludeCompiled`，镜像 Python hybrid_search）；新版由 `RAGFLOW_COMPILED_SERVE` 控制 serve 路径（off/only/first，`internal/common/environments.go:579-596`），编译证据优先按 `source_chunk_ids` 谱系挂回（`internal/agentic_rag/compiled_serve.go:137-157,288`）。
 - 检索只看 `available_int=1`（`RetrievalService.Search` 默认 filter）——未转正产物天然不可见。
 
 ### 第七讲小结：文档内抽取 + 数据集级编译，两段式可见性衔接
@@ -916,12 +918,12 @@ flowchart LR
 
 ## 第八讲：检索侧 —— chunk 怎么被搜回来
 
-> 入口：`internal/service/nlp/retrieval.go`；引擎层：`internal/engine/{elasticsearch,infinity,serenedb,oceanbase}`；agentic：`internal/rag/agentic-rag` + `internal/agent/tool`。
+> 入口：`internal/service/nlp/retrieval.go`；引擎层：`internal/engine/{elasticsearch,infinity,serenedb,oceanbase}`；agentic：`internal/agentic_rag/` + `internal/agent/tool/`。
 
 ### 8.1 RetrievalService.Search —— 三种检索形态
 
 ```go
-// retrieval.go:671 注释的三分支：
+// internal/service/nlp/retrieval.go:671 注释的三分支：
 // - 空问题:      纯 filter 查询（列表/翻页）
 // - 有问题无 embedding model: 仅全文检索
 // - 有问题有 embedding model:  hybrid = fulltext + vector + fusion 融合
@@ -930,10 +932,10 @@ flowchart LR
 
 默认参数：`available_int=1` filter、KNN topK=1024、numCandidates=2048、pageSize=30。
 
-**查询向量化的一个关键细节**（`GetVector`，retrieval.go:972+）：
+**查询向量化的一个关键细节**（`GetVector`，internal/service/nlp/retrieval.go:972+）：
 
 ```go
-// Query: true 镜像 Python Dealer.get_vector (rag/nlp/search.py:75-82)
+// Query: true 镜像 Python Dealer.get_vector (internal/service/nlp/retrieval.go:1171-1172)
 // —— 用 encode_queries 的非对称查询编码（Cohere search_query / Voyage query /
 //    Jina retrieval.query / NVIDIA query）。用文档编码会把查询向量放错空间。
 embeddings, err := embModel.Embed(ctx, models.EmbedRequest{Texts: []string{txt}, Query: true}, ...)
@@ -975,15 +977,15 @@ flowchart TD
 
 检索命中的是子块（第二讲 children_delimiters 切出的碎片），但答案需要完整上下文——`promoteChildren` 把命中的子块**提升回父 chunk** 返回。这正是第五讲 `MaterializeParentChunks`（把 Mom 关系物化成父 chunk 文档写入索引）的检索侧对应：**ingestion 时备好父块，检索时才能升父**。
 
-### 8.4 Agentic 检索（`internal/rag/agentic-rag/` + `internal/agent/tool/`）
+### 8.4 Agentic 检索（`internal/agentic_rag/` + `internal/agent/tool/`）
 
-**三层结构**：
+**新版三层结构**（旧 `internal/rag/agentic-rag/` 目录已不存在）：
 
-1. **Agent 工具层**（`agent/tool/agentic_search.go`）：`hybrid_search`/`vector_search`/`bm25_search` 三工具，向量权重分别 0.3/1.0/0.0；`agent/tool/retrieval.go` 的 Retrieval 工具（eino-tool 信封格式）。
-2. **agentic-rag 运行时**（`rag/agentic-rag/runtime/`）：`tool_executor.go` 调 `GetRetrievalService().Search`；`tool_search.go` 定义各检索腿（hybrid/vector/bm25/grep）的日志/思考块契约（与 Python `search.py` 逐行对齐的日志格式）。
-3. **agentic-rag 图**（`rag/agentic-rag/`）：`agentic_rag_graph.go`（检索图编排）、`graph_fanout.go`（多 KB/多查询扇出）、`coverage_step.go`（覆盖度评估）、`grep_sed_narrow.go`（关键词先定位再收窄）、`doc_fetch.go`、`keywords.go` 等——Python rag/nlp 检索与 agentic 检索策略的 Go 移植。
+1. **画布检索工具层**（`internal/agent/tool/agentic_search.go`）：`hybrid_search`/`vector_search`/`bm25_search` 三工具，向量权重分别 0.3/1.0/0.0；`internal/agent/tool/retrieval.go` 的 Retrieval 工具（eino-tool 信封格式）——这一层保留，但不再是 agentic 的依赖载体。
+2. **ADK Agent 与模板层**（`internal/agentic_rag/`）：`agent.go`（`adk.ChatModelAgent` 装配、ReAct 循环、三本 ledger、`finalizeAnswer` 组稿）、`config.go`（YAML 模板解析、按 ID 精确选模板）、`run_session.go`（`adk.Runner` 启动迭代）；模板定义在 `conf/agentic_rag.yaml`。
+3. **检索工具与编译证据层**（`internal/agentic_rag/`）：`tool_grep_chunks.go` / `tool_search_bm25_chunks.go` / `tool_search_semantic_chunks.go` / `tool_list_chunks.go` 等工具落地检索；`compiled_evidence.go`（循环前证据预探针）、`compiled_serve.go` + `helper.go`（编译产物按 `source_chunk_ids` 谱系挂回证据）——**替换旧版手写检索图与 `runtime/` 目录**。
 
-**指针透传细节**（tool_executor.go:2031+）：`SimilarityThreshold`/`KeywordsSimilarityWeight` 作为指针传递——**nil（调用方未给）必须保持 nil 让服务用自己的默认值，而 0 是真实的覆盖**。取零值地址曾把"阈值0/纯向量权重"强加给所有省略参数的调用方。
+**指针透传细节**（internal/agent/tool/agentic_search.go:121-123）：`SimilarityThreshold`/`KeywordsSimilarityWeight` 作为指针传递——**nil（调用方未给）必须保持 nil 让服务用自己的默认值，而 0 是真实的覆盖**。取零值地址曾把"阈值0/纯向量权重"强加给所有省略参数的调用方。
 
 ### 8.5 从 ingestion 到检索的字段全景
 
@@ -1040,7 +1042,7 @@ flowchart LR
 
 > 写侧：`internal/ingestion/component/knowledge_compiler/`（文档级组件，pipeline 图内）+ `internal/ingestion/knowledge_compile/`（数据集级消费者，pipeline 图外）。
 >   
-> 读侧：`internal/rag/agentic-rag/`（五阶段研究图）+ `runtime/`（叶子能力库）。
+> 读侧：`internal/agentic_rag/`（ADK 单 Agent + YAML 模板 + 三本 ledger）+ `conf/agentic_rag.yaml`。
 >   
 > 一枚硬币的两面：知识编译是**写侧深加工**（把散落 chunks 预组织成高密度知识产物），Agentic RAG 是**读侧深检索**（多轮工具循环逼近答案），两者在检索时直接交汇（9.8）。
 
@@ -1057,16 +1059,16 @@ chunks ──Compiler(文档级组件)──► 知识产物 ──available_int
                           available_int=1 → 检索可见
 
 读侧（在线，每问题一次）：
-问题 ──Agentic RAG 图──► (agent→draft→sca)* 研究环 ──► 答案
+问题 ──ADK ReAct 循环──► 模型调工具 + 三本 ledger 计量 ──► finalizeAnswer 组稿 ──► 答案
                     ▲
-                    └─ CompiledExpander：命中 chunk 后用编译产物扩展证据集
+                    └─ 编译证据优先：按 source_chunk_ids 谱系挂回原始 chunk
 ```
 
 **为什么值得**：普通 chunk 检索只看局部——问"全局主旨"或"跨文档实体关系"时召回零散。知识编译付出 LLM 成本预先组织（一次编译、每次检索受益）；Agentic RAG 付出多轮 LLM 成本逼近（证据不足就改写查询再来一轮）。
 
 ### 9.2 文档级组件：一个组件，四个变体
 
-注册名 `"Compiler"`（component.go:46，与 Python `rag/flow/compiler/compiler.py` 对齐——前端画布和 Go 内置模板解析到同一节点）。变体不是 DSL 指定的，而是**由编译模板的 kind 推导**（`common.KindToVariant`；模板解析优先级 `compilation_template_id > compilation_template_group_id`，component.go:106-113）。
+注册名 `"Compiler"`（component.go:46，与 Python `rag/flow/compiler/compiler.py` 对齐——前端画布和 Go 内置模板解析到同一节点）。变体不是 DSL 指定的，而是**由编译模板的 kind 推导**（`common.KindToVariant`；模板解析优先级 `compilation_template_id > compilation_template_group_id`，internal/agent/runtime/component.go:127-134）。
 
 | 变体        | 包               | 原理                                                                     |
 | --------- | --------------- | ---------------------------------------------------------------------- |
@@ -1077,7 +1079,7 @@ chunks ──Compiler(文档级组件)──► 知识产物 ──available_int
 
 **最关键的协议设计**（component.go:73-79）：输出 schema **故意与上游 chunker 逐字节一致**（`output_format:"chunks"`）。编译产物转成 chunk 形状**合并进主流 chunk 流**，下游 Tokenizer 照常消费——Compiler 是 chunk 流里一个"夹带私货"的中间人。为此 `chunkerOutputs` 在本包重新声明而不 import chunker 包：避免拖进 chunker 的 CGO 依赖。
 
-MAP 阶段的并发纪律：所有变体共享一个**进程级、vCPU 大小的编译池**（`SetBatchSubmitter` 注入，structure.go:20-30），一个文档的编译不会打满 LLM 并发。
+MAP 阶段的并发纪律：所有变体共享一个**进程级、vCPU 大小的编译池**（`SetBatchSubmitter` 注入，internal/ingestion/component/knowledge_compiler/structure/structure.go:19-29），一个文档的编译不会打满 LLM 并发。
 
 ### 9.3 端到端演算 A：一篇文档走完 wiki 编译
 
@@ -1112,7 +1114,7 @@ c5: 徐庶临行荐孔明；赵云长坂坡救阿斗……
 
 **② REDUCE**（纯代码精确归并，不调 LLM）：跨批去重——"刘备"在批 1（结义关系主语）和批 2（三顾茅庐主语）各出现一次，合并为同一身份，两批 claims 挂到同一实体下。
 
-**③ PLAN**（规划页面）：entity 模式每实体一页 → 刘备页/关羽页/张飞页/诸葛亮页/赵云页；topic 模式可把相关身份合并成一页再分配（wiki.go:398-400 注释）。
+**③ PLAN**（规划页面）：entity 模式每实体一页 → 刘备页/关羽页/张飞页/诸葛亮页/赵云页；topic 模式可把相关身份合并成一页再分配（internal/ingestion/component/knowledge_compiler/wiki/wiki.go:417-419 注释）。
 
 **④ REFINE**（逐页 LLM 精修）：聚合该实体全部 claims/relations 生成 wiki 风格页面 + 章节。关羽页（示意）：
 
@@ -1127,7 +1129,7 @@ c5: 徐庶临行荐孔明；赵云长坂坡救阿斗……
 - 结义兄弟：刘备、张飞
 ```
 
-**⑤ 产物物化**（wiki.go:269-331）：
+**⑤ 产物物化**（internal/ingestion/component/knowledge_compiler/wiki/wiki.go:285-347）：
 
 - 全部页面 + 章节一次性批量 embedding（页面和章节都必须带向量，缺 embedder 直接报错）
 - `MergeIntoStore` + `CosineDecider{Threshold: param.SimilarityThreshold}`：余弦相似度判重——过线 UPDATE、不过线 INSERT（统计 Inserted/Updated/DuplicatesDropped）
@@ -1138,7 +1140,7 @@ c5: 徐庶临行荐孔明；赵云长坂坡救阿斗……
 
 ### 9.4 端到端演算 B：RAPTOR 树
 
-`tree_order`（B+ 树的"阶"，raptor.go:8-11）= level-0 簇的平均 chunk 数。设 6 chunks、order=3：
+`tree_order`（B+ 树的"阶"，internal/ingestion/component/knowledge_compiler/tree/raptor.go:8-11）= level-0 簇的平均 chunk 数。设 6 chunks、order=3：
 
 ```
 Level 0:  c1 c2 c3 c4 c5 c6        （按文档顺序）
@@ -1161,7 +1163,7 @@ Level 2:  s_root（单节点即根，递归终止）
 
 ### 9.5 数据集级消费者：Option E 调度
 
-设计核心（event.go:16-26 包注释）：**MySQL 是调度事实源，NATS 只是尽力唤醒**。
+设计核心（internal/ingestion/knowledge_compile/event.go:16-26 包注释）：**MySQL 是调度事实源，NATS 只是尽力唤醒**。
 
 - **Publisher**：`Publish` = 事务性 backlog 追加 + NATS `notify.kc.workers` 唤醒，两者在一个调用里成对出现（`knowledge_compile_docs` 表，每 KB 一行）；NATS 掉了有 2s 轮询兜底
 - **Claimer**：集群竞争 `TryClaim`（backlog→inflight 是**移动**不是复制）；每 KB 同一时间只有一个租约 → **同一 KB 串行处理**（wiki 跨文档合并需要看到稳定全集）
@@ -1183,112 +1185,144 @@ t4  W1 Ack(D1批) → 发现 backlog 非空 → 继续认领 D2
       W1 若复活：Ack/写 → ErrClaimTokenMismatch 被拒
 t5  用户删除 D3（带 wiki 产物）→ PublishDeleted(variants=["wiki"])
       → 消费者对 D3 打墓碑（tombs），撤回其数据集级贡献
-      ⚠ 空 variants 的删除事件不入队——会被当 legacy 全量事件重建无关产物（event.go:127）
+      ⚠ 空 variants 的删除事件不入队——会被当 legacy 全量事件重建无关产物（internal/ingestion/knowledge_compile/event.go:119）
 ```
 
 四种事件：`doc_completed / doc_deleted / doc_enabled / doc_disabled`（禁用只撤数据集级贡献，文档级产物保留供再启用）。
 
-### 9.6 Agentic RAG：模式与五阶段图
+### 9.6 Agentic RAG：ADK 单 Agent 与模板驱动
 
-**入口链**：对话层 → `internal/agent/retrievalbridge/harness.go` 构造 `RAGTools`（模型/TopN/阈值/权重/doc scope……所有能力的唯一依赖载体）→ `agentic_rag.Rag()`。入口先做 **LLM pre-flight**（一次最小探测——实测教训：MiniMax 余额不足曾让 think block 白叙述几秒才在组稿时失败；现在 provider 死掉在任何叙述开始前就报 `**ERROR**`，agentic_rag.go:1132-1146）。
+**结论先行**：新版把旧版的「四档模式 + Eino 手写五阶段图 + slots 账本」整体重写为**单个 ADK Agent + YAML 模板驱动**——没有 low/medium/high/ultra，没有手写研究环，也没有 slot 表。只有 reasoning level 5 才进 agentic，其余档位（0–4）留在普通 pipeline（`internal/service/chat_pipeline.go:5711`、`internal/service/chat_pipeline.go:5766`）。
 
-**四档模式**（runtime/config.go:84-116）：
-
-| 模式     | agentic | SCA | SCA轮数 | planner扇出 | session轮次 | 每查询snippet | 工具面                   |
-| ------ | ------- | --- | ----- | --------- | --------- | ---------- | --------------------- |
-| low    | ✗       | ✗   | 0     | ✗         | 4         | –          | 无工具（单次 direct_search） |
-| medium | ✓       | ✓   | 3     | ✗         | 8         | 6          | 全工具                   |
-| high   | ✓       | ✓   | 3     | ✓         | 8         | 8          | 全工具                   |
-| ultra  | ✓       | ✓   | 5     | ✓         | 10        | 10         | 全工具 + graph_explore   |
-
-未识别的档位 → NAIVE 兜底并记日志（用户输入的拼写错误不该 fail 请求）。
-
-**五阶段图**（agentic_rag_graph.go:19-28，Eino `compose.NewGraph` Pregel 模式编译——因为研究环是环）：
+**入口链**（`internal/service/chat_pipeline.go:456` → `internal/service/agentic_pipeline.go:79` → `internal/agentic_rag/agent.go:686`）：
 
 ```
-formalize_question → [planner → prefetch] → rag_agent → draft → sca
-    ├─ sufficient ─────────────────────────→ formalize_answer
-    └─ insufficient → query_rewrite ──────→ rag_agent（下一轮）
+AsyncChat → engineAgenticRAG → s.agenticRag               (chat_pipeline.go:456)
+  → resolveChatAgenticTemplate                            (agentic_pipeline.go:51-61)
+  → agentic_rag.Run(Input{TemplateID, Template...})       (agentic_pipeline.go:321-337)
+  → adk.ChatModelAgent + Runner                           (agent.go:893-931, run_session.go:108-115)
 ```
 
-预算三件套（L1506-1522）：**图级无总时钟**（曾有 TotalBudgetS+30s 总限时会拦腰截断流式组稿，已移除）；靠 per-node 超时 + **节点访问预算**（一轮研究 = rag_agent→draft→sca = 3 visits；按 run steps 计数会多干 3 倍活才触发保护）+ `guard` 路由。预算耗尽 → `stop` 节点**报错并丢弃 state**（不拿半成品组稿，防 slots/draft 泄漏下游）。Eino `WithMaxRunSteps(limit*2+16)` 只是防接线错误的兜底。
+旧入口 `internal/agent/retrievalbridge/harness.go` 已删除；该目录现只剩 `enhancer.go`/`memory.go`/`runtime_adapter.go`，用途收敛为画布检索适配，不再是 agentic 的依赖载体。
 
-**routeSCA 决策表**（L989-1013 注释整理）——是否再来一轮由**记录**决定，reviewer 的 verdict 只是一票：
+**模板机制**：模板定义在 `conf/agentic_rag.yaml`，结构体 `Template{ID,Name,Description,Temperature,Tools,Content}`（`internal/agentic_rag/config.go:42-56`）。选择规则只有一条——按 ID 精确解析：`resolveTemplateFor` 对空 id 或未知 id **硬失败**（`config.go:188-207`），没有 default_id、env 覆盖或「取第一个模板」兜底。配置文件按 mtime 热重载（`config.go:147-181`）。默认 ID 为 `smart-reasoning`（`internal/service/agentic_pipeline.go:49`），可被 kwargs 的 `agent_mode` 覆盖（`agentic_pipeline.go:51-61`）。
 
-| 记录状态           | 判定                                                           |
-| -------------- | ------------------------------------------------------------ |
-| 还有活干 且 本轮还在涨证据 | 再来一轮——**即使 reviewer 说 SUFFICIENT**（它只评判读到的段落，slot 表才是框架自己的账） |
-| 还有活干 且 停滞      | reviewer 决定：INSUFFICIENT 且有具体 gap → 再来；否则关闭                  |
-| 没活了            | 关闭                                                           |
-| UNKNOWN        | 不是判断，只有记录能要求新一轮                                              |
+`conf/agentic_rag.yaml` 真实内容（当前仅一个模板）：
 
-其中"活" = unresolved slots ∪ SCA 提取的 gaps；"涨" = `LastRoundNew>0`。**NoProgress**：scaNode 对选中的 view 做 hash，与上次 review 相同即置位（"同样视图看两遍，再多轮也不改变结论"——2026-09-14 实测教训，L958-984）。**枚举特判**（L1633-1644）：planner 声明的枚举型问题（Coverage.Ok）硬限 2 轮——三国/关羽实测第 2 轮 11→14 个成员、第 3 轮 +0 chunks 纯浪费。
+| 字段 | 真实值 | 位置 |
+| ---- | ------ | ---- |
+| `templates[0].id` | `smart-reasoning` | `conf/agentic_rag.yaml:2` |
+| `name` | Progressive Agentic RAG | `conf/agentic_rag.yaml:3` |
+| `description` | Agentic RAG mode over Knowledge Bases（三种定位角色：Pattern Match / Lexical Recall / Semantic Bridge） | `conf/agentic_rag.yaml:4-8` |
+| `temperature` | `0.5`（指针；未声明则沿用模型默认） | `conf/agentic_rag.yaml:9`、`config.go:51` |
+| `tools` | think / todo_write / grep_chunks / search_bm25_chunks / search_semantic_chunks / list_chunks / run_javascript / search_metadata | `conf/agentic_rag.yaml:10-18` |
+| `content` | Role → Mission → Tools → How to work → The answer → Ground rules 六段 | `conf/agentic_rag.yaml:19-55` |
+| 停止条件 | 「Stop when the required retrieval steps are complete…」 | `conf/agentic_rag.yaml:44` |
 
-### 9.7 端到端演算 D：一个问题走完 Agentic RAG（high 模式）
+**预算机制**：三重上限取代旧档位参数——循环上限 `MaxIterations` 默认 120（`agent.go:154`），显式入参优先、再读环境变量、钳到 ≥1（`agent.go:159-168`、`Input.MaxIterations` 见 `agent.go:71`）；墙钟 15 分钟（`agentic_pipeline.go:43`）；token 预算 500k（`agentic_pipeline.go:77`，`0` 关闭）。省钱的关键在**编译证据预探针**：进环前先搜一次，若编译 claim 已能作答则**整轮跳过**（`agent.go:783-828`、`internal/agentic_rag/compiled_evidence.go:607`）。
+
+**ReAct 研究环**：`adk.ChatModelAgent`（`agent.go:893-931`）自带 ReAct 循环与 retry/failover/checkpoint，**没有手写图循环**；`Runner`（`run_session.go:108-115`）在一轮内启动迭代（`agent.go:965`），事件由 `consumeAgentEvents` 消费（`agent.go:1085-1267`），最后 `finalizeAnswer` 组稿（`internal/agentic_rag/agent.go:1722`）。停止由「模型不再调工具 + `MaxIterations` 上限」共同决定，prompt 里还有一条「证据已回答就停」的软约束（`conf/agentic_rag.yaml:44`）。
+
+```mermaid
+flowchart TD
+    A["Run 入口<br/>agent.go:686"] --> B["编译证据预探针<br/>agent.go:783-828"]
+    B -->|"claim 可作答"| Z["整轮跳过<br/>compiled_evidence.go:607"]
+    B -->|"不可用"| C["adk.ChatModelAgent<br/>agent.go:893-931"]
+    C --> D["Runner 启动迭代<br/>agent.go:965 / run_session.go:108"]
+    D --> E["ADK 内置 ReAct<br/>模型调工具 / 读 chunk"]
+    E --> F["consumeAgentEvents<br/>agent.go:1085-1267"]
+    F -->|"无新工具调用 或 达上限"| G["finalizeAnswer<br/>internal/agentic_rag/agent.go:1722"]
+    E -->|"15min / 500k 触顶"| G
+```
+
+### 9.7 端到端演算 D：一个问题走完 ADK ReAct 循环
 
 问题：**"桃园结义三兄弟中，斩杀颜良的那位水淹了哪座城池？军师又是谁推荐的？"**（三跳：结义→斩颜良者→水淹之城；军师→推荐人）
 
-追踪字段：`SearchRounds / LastRoundNew / UnresolvedSlots / Verdict / NoProgress`
+追踪字段：`TemplateID / MaxIterations / 工具调用 / 三本 ledger 计数`
 
 ```
-formalize_question（visit 1）
-  形式化并登记 slot 表：
-    slot1: 斩颜良的结义兄弟（Candidate=nil）
-    slot2: 此人水淹的城池
-    slot3: 军师的推荐人
-planner（visit 1，high 才有）
-  拆解：Q1"桃园结义三兄弟" Q2"谁斩颜良" Q3"水淹七军围哪座城" Q4"谁推荐诸葛亮"
-prefetch（visit 1，跟随 fan-out 开）
-  每个子问题预取一轮混合检索垫底
-rag_agent（round 1，计 3 visits）
-  action session 工具循环（ActionMaxTurns=8，每查询最多读 8 条 snippet）：
-    search_chunks("桃园结义")   → 命中 c1 → slot1="关羽" ✓
-    search_chunks("关羽 水淹")  → 命中"水淹七军围樊城" → slot2="樊城" ✓
-    search_chunks("推荐诸葛亮") → 弱证据 → slot3 候选="徐庶"（strength 0.4）
-  证据池 +12 chunks（LastRoundNew=12）
-draft（同节点内）：草案"关羽水淹樊城；军师由徐庶推荐"
-sca（同节点内）：slot3 证据弱 → Verdict=INSUFFICIENT，gaps=["推荐人证据不足"]，UnresolvedSlots=1
+入口与选模板（agentic_pipeline.go:51-61）
+  kwargs 未给 agent_mode → 默认 ID="smart-reasoning"（agentic_pipeline.go:49）
+  ParseOverride(chat.PromptConfig["agentic_rag"]) → ResolveTemplate
+    → Template{Content, Tools=[think,todo_write,grep_chunks,...]}（override.go:35,127）
 
-  ── routeSCA：work=gaps(1)>0 ✓；grew=+12>0 ✓ → wants ✓
-     rounds 1<3 ✓；RemainingS 充足 ✓ → nodeQueryRewrite ──
+编译证据预探针（agent.go:783-828）
+  prefetchCompiledEvidence（compiled_evidence.go:607）先搜一次：
+    无匹配 claim → 落入 ReAct 循环
+    （若 claim 已能作答 → answerFromClaims 直接返回，整轮跳过）
 
-query_rewrite（visit 1）
-  按 gap 定向重写："徐庶 荐 孔明"
-rag_agent（round 2，计 3 visits）
-  search_chunks("徐庶 荐 诸葛") → 强证据"徐庶临行荐孔明" → slot3 确认 ✓
-  LastRoundNew=+3，UnresolvedSlots=0
-draft → 草案更新
-sca → Verdict=SUFFICIENT，无 gaps
+adk.ChatModelAgent 装配（agent.go:893-931）
+  Name="smart-reasoning"，Instruction=tmpl.Content，
+  MaxIterations=120（agent.go:154），Tools=模板清单（conf/agentic_rag.yaml:10-18）
 
-  ── routeSCA：work=false（无 gaps 无 unresolved）
-     → "nothing left → close out" → nodeFormalizeAnswer ──
+Runner.Run 启动迭代（agent.go:965, run_session.go:108-115）
+  迭代 1：
+    think → 拆解三跳
+    grep_chunks("桃园结义|斩颜良") → 命中 → list_chunks 深读 → "关羽 = 斩颜良者" ✓
+    search_semantic_chunks("水淹七军 樊城") → 命中 → list_chunks → "樊城" ✓
+    search_semantic_chunks("推荐 诸葛亮") → 弱证据 → 徐庶候选
+    instrumentedTool 逐次计量（agent.go:601-670）：
+      docIDLedger +3 文档；chunkReadLedger deep+6；servedLedger 记 3 条查询
+  迭代 2：
+    grep_chunks("徐庶 荐 孔明") → 强证据"徐庶临行荐孔明" → list_chunks 深读确认 ✓
+    chunkReadLedger deep+2；新证据入证据集
 
-formalize_answer（visit 1）
-  组稿带引用的正式回答（流式，须让模型说完——这正是移除图级总时钟的原因）
+consumeAgentEvents（agent.go:1085-1267）
+  模型本轮不再发起工具调用 → ReAct 循环自然终止
+  （停止不靠 verdict/slots；另有 15min / 500k 硬预算 agentic_pipeline.go:43,77）
+
+finalizeAnswer（internal/agentic_rag/agent.go:1722）
+  组稿带引用：工具打印的 ref 被转成 [ID:n] 编号引用（conf/agentic_rag.yaml:48）
 ```
 
-访问预算对账：1(formalize) + 1(planner) + 1(prefetch) + 3×2(两轮研究) + 1(rewrite) + 1(answer) = **10 visits**。若中途预算耗尽：guard → stop → 报错，state 清空返回。
+预算对账：预探针 1 次搜索（可整轮跳过）+ 2 轮 ReAct 迭代；硬上限 120 iterations / 15min / 500k（`agent.go:154`、`agentic_pipeline.go:43,77`），均未触顶。
 
-反面演算（体现"记录优先于 verdict"）：
+反面演算（新机制如何收敛）：
 
-- 若 round 2 后 reviewer 说 SUFFICIENT 但 slot 表仍有 unresolved → **再来一轮**（work left ∧ still learning，L1004-1006：2026-09-15 实测 ended with unresolved=0 但答案少 6 个成员——所以空表也不是完备性证明）
-- 若 round 2 一条新证据都没捞到（grew=0）且 verdict 是 UNKNOWN → 关闭（stalled 且无人主张再来）
+- 若预探针的编译 claim 已覆盖三跳 → `answerFromClaims` 直接作答，工具调用计数为 0（`agent.go:783-828`）——这是整轮跳过，不是「低档位直搜」。
+- 若模型反复读同一批 chunk 不产新证据 → 没有 routeSCA/NoProgress 判定；收敛靠 `MaxIterations` 上限（`agent.go:154`）与 prompt 的「新读取不再改变答案即停」（`conf/agentic_rag.yaml:44`）。
 
 ### 9.8 交汇点：CompiledExpander
 
-写侧产物在读侧的消费入口是 `runtime/tool_compiled_expansion.go`（`CompiledStore` 接口，镜像 Python `use_compiled=True → _expand_with_compiled`，harness.go:162-175 接线）：
+**结论先行**：写侧产物在读侧的消费入口已从 harness 接线改为**编译证据优先（compiled-evidence-first）**——先跑一次常规混合检索，再用 `source_chunk_ids` 谱系把「由这些 chunk 编译出的产物行」捞出来（`internal/agentic_rag/compiled_serve.go:137-157,288`），接线点在 `internal/agentic_rag/helper.go:537`（locate 结果）与 `internal/agentic_rag/helper.go:708`（深读结果），**替换旧版 `harness.go:162-175`**；循环前探针见 `internal/agentic_rag/compiled_evidence.go:607`，完整 serve 路径与开关见 10.5。
 
 - search_chunks 命中普通 chunk 后，用**问题向量**查编译产物行：`compile_kwd ∈ {tree, wiki_page, artifact_page, essence}`、`knowledge_graph_kwd ∈ {entity, relation}`、`available_int=1`
 - 命中的产物行带 `source_chunk_ids` → 把指向的**原始 chunk** 拉进证据集——编译产物是导航索引，证据仍是原文（保引用可溯）
 - Dense 腿硬约束（L32-42 警告）：必须命名传参 `num_candidates=max(topN,256)`、`similarity=0.1`——位置参数写反会把 HNSW 候选列表压塌、**静默摧毁召回**
 
-### 9.9 Slots：agentic 检索的账本
+### 9.9 Ledger：新版的计量与停止判定
 
-runtime 的核心数据模型（action_session.go:63+）：每个未知实体一个 `Variable`（slot），工具结果以 `ToolOutcome/ApplyPatch` 回填。三条纪律：
+**结论先行**：旧版 `Variable / ToolOutcome / ApplyPatch / slots.Value / Alternates / routeSCA` 一套账本**全部消失**。新版只留三本并发安全的**计量账** + 一个工具装饰器——**只记录「读过什么、服务过什么」，不裁决真相**；继续/停止由「模型不再调工具 + `MaxIterations` 上限」决定。
 
-1. slot 的 Candidate 文本**不透明**——不许拆分/计数/数值比较；类型化（`slots.Value`）才允许 merge，未类型化不合并而非猜测解析。
-2. 对比落败的 claim 记进 `Alternates` 而非丢弃——框架不裁决真相，但不扔掉另一说。
-3. slot 表 + SCA gaps 的并集就是 routeSCA 的"活"——研究环唯一客观的继续依据。
+| 账本 | 记什么 | 位置 |
+| ---- | ------ | ---- |
+| `docIDLedger` | 去重后的 doc_id 集合（`Add` 丢空值去重，`Snapshot` 排序保字节稳定） | `agent.go:314-354` |
+| `chunkReadLedger` | deep/shallow 两类读取次数 + 各自 chunk id 集合（`AddDeep`/`AddShallow`/`AddDeepIDs`） | `agent.go:366-410`、`agent.go:514-574` |
+| `servedLedger` | 文档 stem → 服务过它的不同查询集合（同一文档被几个查询命中） | `agent.go:428-495` |
+| `instrumentedTool` | 把上面三本账挂到每个工具调用上，统一记录调用耗时/错误并累加计量 | `agent.go:601-670` |
+
+**为什么不裁决真相**：账本只回答「哪几篇文档进过证据集、每个文档被哪些查询 served、深读/浅读各读了多少 chunk」，用于预算核算与可复现审计；claim 的真假、要不要再来一轮，不再由任何账本投票，而交给模型在 ReAct 循环里自行判断。
+
+**停止判定**（无 verdict、无 slot 并集判定）：
+
+1. **主判定**：模型本轮不再发起工具调用 → ADK ReAct 自然终止（`agent.go:1085-1267`）。
+2. **硬上限**：`MaxIterations` 默认 120，显式入参/环境变量优先、钳到 ≥1（`agent.go:154`、`agent.go:159-168`）。
+3. **预算兜底**：15min 墙钟（`agentic_pipeline.go:43`）+ 500k token（`agentic_pipeline.go:77`），在 turn 边界结算。
+4. **整轮跳过**：编译证据预探针命中且 claim 可作答时直接返回（`agent.go:783-828`、`compiled_evidence.go:607`）。
+5. **软约束**：prompt 的「证据已回答、新读取不再改变答案即停」（`conf/agentic_rag.yaml:44`）。
+
+```mermaid
+flowchart LR
+    T["工具调用"] --> I["instrumentedTool<br/>agent.go:601-670"]
+    I --> D["docIDLedger<br/>agent.go:314-354"]
+    I --> C["chunkReadLedger<br/>agent.go:366-410 / 514-574"]
+    I --> S["servedLedger<br/>agent.go:428-495"]
+    D --> M["计量账：只记读过什么<br/>不裁决真相"]
+    C --> M
+    S --> M
+    M --> STOP["停止：无工具调用 + MaxIterations<br/>+ 15min / 500k 预算"]
+```
 
 ### 第九讲小结：一枚硬币的两面——写侧深加工 vs 读侧深检索
 
@@ -1302,9 +1336,9 @@ flowchart TD
         C3 -->|"Consumer 数据集级<br/>跨文档去重合并"| C4["available_int=1 检索可见"]
     end
     subgraph R["读侧（在线，每问题一次）"]
-        Q["问题"] -->|"Agentic RAG 图<br/>研究环"| A["答案"]
+        Q["问题"] -->|"ADK ReAct 循环<br/>工具调用 + 三本 ledger"| A["答案"]
     end
-    C4 -->|"CompiledExpander<br/>命中 chunk 后用问题向量查产物，顺 source_chunk_ids 拉原始证据"| R
+    C4 -->|"编译证据优先<br/>按 source_chunk_ids 谱系挂回原始证据"| R
 ```
 
 **四个变体的输入/输出**：
@@ -1326,163 +1360,183 @@ flowchart TD
 
 ## 第十讲：Agentic RAG 全流程精讲
 
-> 读侧源码：`internal/rag/agentic-rag/`（`agentic_rag_graph.go` 图编排 + `runtime/` 叶子能力库）+ `internal/agent/tool/`（工具层）。
+> 读侧源码：`internal/agentic_rag/`（`agent.go` ADK Agent 主循环 + `run_session.go` Runner + `config.go` 模板注册 + `tool_*.go` 工具集）+ `internal/service/agentic_pipeline.go`（入口与预算）。旧版 `rag/agentic-rag/` 的五阶段图与 slots 账本已整体移除。
 >   
 > 本讲把第九讲 9.6–9.9 的原理落成**可逐阶段对照的输入/输出表**：每个节点吃什么、吐什么，以及一个三跳问题怎么走完两轮研究环。
 
-### 10.1 入口链与四档模式
+### 10.1 入口链与模板配置
 
-入口链：对话层 → `internal/agent/retrievalbridge/harness.go` 构造 `RAGTools`（模型/TopN/阈值/权重/doc scope……所有能力的唯一依赖载体）→ `agentic_rag.Rag()`。入口先做 **LLM pre-flight**（一次最小探测——实测教训：MiniMax 余额不足曾让 think block 白叙述几秒才在组稿时失败；现在 provider 死掉在任何叙述开始前就报 `**ERROR**`，agentic_rag.go:1132-1146）。
+**结论：四档模式（low/medium/high/ultra）已整体废弃，改为「一个 YAML 模板 ID 决定一切」；模板 ID 为空或未知直接硬失败，不再兜底成 NAIVE。**
 
-| 模式     | agentic | SCA | SCA 轮数 | planner 扇出 | session 轮次 | 每查询 snippet | 工具面                            |
-| ------ | ------- | --- | ------ | ---------- | ---------- | ----------- | ------------------------------ |
-| low    | ✗       | ✗   | 0      | ✗          | 4          | –           | 无工具（单次 direct_search，≈ 普通 RAG） |
-| medium | ✓       | ✓   | 3      | ✗          | 8          | 6           | 全工具                            |
-| high   | ✓       | ✓   | 3      | ✓          | 8          | 8           | 全工具                            |
-| ultra  | ✓       | ✓   | 5      | ✓          | 10         | 10          | 全工具 + graph_explore            |
+入口链（新版 `67f5d746b`）：
 
-未识别的档位 → NAIVE 兜底并记日志（用户输入的拼写错误不该 fail 请求）。检索腿的向量权重：hybrid 0.3 / vector 1.0 / bm25 0.0（`agent/tool/agentic_search.go`）。
+```
+用户请求 → internal/service/chat_pipeline.go:456（分派 agenticRag）
+        → internal/service/agentic_pipeline.go:79（agenticRag）
+        → :51-61 resolveChatAgenticTemplate（kwargs["agent_mode"] 选模板）
+        → :321-337 agentic_rag.Run(...)
+```
 
-### 10.2 五阶段图：全流程一屏看懂
+- **分派**：`internal/service/chat_pipeline.go:456` 命中 engine 后 `return s.agenticRag(...)`；web search provider 经 context 注入（`:450`）。
+- **选模板**：`internal/service/agentic_pipeline.go:49` 默认 ID = `smart-reasoning`；`:51-61` 用 `kwargs["agent_mode"]` 覆盖，并叠加 `PromptConfig["agentic_rag"]` 的 override 走 `ResolveTemplate`。
+- **硬失败**：`internal/agentic_rag/config.go:188-207` 的 `resolveTemplateFor` 对空 id、未知 id、空 content 一律返回 error——拼写错误不再被静默兜底。
+- **运行**：`internal/service/agentic_pipeline.go:321-337` 把 Template、TenantID、DatasetIDs、工具计数回调传入 `agentic_rag.Run(...)`。
+
+模板配置（`conf/agentic_rag.yaml`）：
+
+| 模板 ID | 名称 | temperature | 工具清单（`conf/agentic_rag.yaml:10-18`） |
+| ------- | ---- | ----------- | ---------------------------------------- |
+| `smart-reasoning` | Progressive Agentic RAG | 0.5（`:9`） | think / todo_write / grep_chunks / search_bm25_chunks / search_semantic_chunks / list_chunks / run_javascript / search_metadata |
+
+> 新版只随附**一个**模板 `smart-reasoning`（`conf/agentic_rag.yaml:2`）。模板结构 = `id/name/description/temperature/tools/content`（`internal/agentic_rag/config.go:42-64`）；工具工厂 registry 见 `internal/agentic_rag/config.go:75-105`——`search_chunks`/`graph_explore`/`graph_doc_outline`/`navigate_tree`/`navigate_structure`/`web_search` 仍注册但**不在默认 tools 里**。
+
+预算上限表：
+
+| 预算 | 值 | 源码 | 触发行为 |
+| ---- | -- | ---- | -------- |
+| 墙钟超时 | 15 min | `internal/service/agentic_pipeline.go:43`（`:114` 挂到 context） | 超时取消 context，整轮收尾 |
+| token 上限 | 500,000 | `internal/service/agentic_pipeline.go:77`（`:129` 读 env） | 在**轮边界**停下（`agent.go:1144`） |
+| ReAct 循环上限 | 120 次迭代 | `internal/agentic_rag/agent.go:154`（`:159-168` 解析优先级） | 到顶强制收尾 |
+
+### 10.2 ADK ReAct 全流程一屏看懂
+
+**结论：手写五阶段图（formalize → planner → prefetch → rag_agent → draft → sca + routeSCA）整体删除，换成 ADK 的 `adk.ChatModelAgent` + `adk.Runner`；ReAct 循环由 ADK 内部驱动，不再有图节点。**
 
 ```mermaid
 flowchart TD
-    Q["用户问题"] --> FQ["formalize_question<br/>形式化问题 + 登记 slot 表"]
-    FQ --> PL["planner<br/>拆解子问题（仅 high/ultra）"]
-    PL --> PF["prefetch<br/>每个子问题预取一轮混合检索"]
-    PF --> RA
-    subgraph LOOP["一轮研究 = 3 次节点访问（可循环多轮）"]
-        RA["rag_agent<br/>action session 工具循环<br/>四条检索腿 + ApplyPatch 回填 slots"] --> DR["draft<br/>生成草案（内部产物，不流出）"]
-        DR --> SC["sca<br/>对账：verdict + gaps + UnresolvedSlots"]
+    Q["用户问题"] --> P["agentic_pipeline<br/>选模板 + 设预算"]
+    P --> A["adk.ChatModelAgent<br/>system prompt + 工具集"]
+    A --> R["adk.Runner.Run<br/>启动迭代"]
+    R --> LOOP["ReAct 循环（ADK 内部驱动）"]
+    subgraph LOOP
+        T["模型思考 / 调工具"] --> O["工具观察结果<br/>ledger 计量"]
+        O --> D{"还调工具？"}
+        D -->|"是，且未到上限"| T
+        D -->|"否，或到 MaxIterations / 预算"| F
     end
-    SC --> RS{"routeSCA<br/>还有活干 ∧ 还在涨证据？<br/>（决策详见 10.4）"}
-    RS -->|"否：账本清零或停滞"| FA["formalize_answer<br/>流式组稿 + 引用"]
-    RS -->|"是：再来一轮"| QR["query_rewrite<br/>按 gaps 定向重写查询"]
-    QR -->|"新查询送回 rag_agent"| RA
-    FA --> OUT["带引用的回答"]
+    F["finalize 流式组稿<br/>引用 ID 编号"] --> OUT["带引用的回答"]
 ```
 
-用 Eino `compose.NewGraph` Pregel 模式编译——因为研究环是环。图中子框图住的 `rag_agent → draft → sca` 就是**一轮研究**（计 3 次节点访问），可循环多轮；这也是「节点访问预算」的计量单位。
+关键对应：`adk.ChatModelAgentConfig` 在 `internal/agentic_rag/agent.go:893-931`，Runner 在 `internal/agentic_rag/run_session.go:108-115`，迭代启动 `agent.go:965`，事件消费 `agent.go:1085-1267`，finalize `internal/agentic_rag/agent.go:1722`。
 
-### 10.3 逐阶段输入/输出（本讲核心）
+### 10.3 逐环节输入/输出
 
-| 阶段                      | 输入                              | 输出                                                                                                     |
-| ----------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `formalize_question`    | 用户原始问题                          | 形式化问题 + **slot 表**（每个未知实体一个 Variable，Candidate 初始 nil）                                                 |
-| `planner`（仅 high/ultra） | 形式化问题                           | 子问题拆解 + 多 KB/多查询扇出计划                                                                                   |
-| `prefetch`              | 子问题列表                           | 每个子问题各跑一轮混合检索的垫底证据                                                                                     |
-| `rag_agent`             | 当前问题 + 上轮 gaps + 已有证据池          | action session 工具循环（hybrid/vector/bm25/grep 四条检索腿）→ 证据池新增 chunks + 用 `ToolOutcome/ApplyPatch` 回填 slots |
-| `draft`                 | 当前 slots + 证据池                  | 草案答案（内部产物，不流出）                                                                                         |
-| `sca`                   | 草案 + 证据 + slot 表                | Verdict（SUFFICIENT/INSUFFICIENT）+ gaps + UnresolvedSlots + NoProgress 标志                               |
-| `routeSCA`              | slots∪gaps、LastRoundNew、Verdict | 路由：再来一轮 or 关闭                                                                                          |
-| `query_rewrite`         | 本轮 gaps                         | 定向重写后的查询 → 送回 rag_agent                                                                                |
-| `formalize_answer`      | 最终 slots + 证据池                  | 带引用的正式回答（流式输出）                                                                                         |
+**结论：环节从「图节点」变成「一次 ADK 运行的几个调用点」——选模板、装配 Agent、工具循环、账本计量、finalize 组稿。**
 
-`rag_agent` 内部是 action session 工具循环（ActionMaxTurns=8；high 档每查询最多读 8 条 snippet）。
+| 环节 | 输入 | 输出 | 源码 |
+| ---- | ---- | ---- | ---- |
+| agentic_pipeline（选模板/预算） | 用户消息 + kwargs `agent_mode` + Chat.PromptConfig | Template（id/tools/content/temperature）+ 15min/500k 预算 context | `internal/service/agentic_pipeline.go:49,51-61,43,77,79,321-337` |
+| ChatModelAgent（system prompt + 工具集） | Template.Content + 注册工具集 + Model | 可 ReAct 的 ADK Agent（MaxIterations=120） | `internal/agentic_rag/agent.go:893-931`；`conf/agentic_rag.yaml:19`；`internal/agentic_rag/config.go:75-105` |
+| `think` | thought / next_thought_needed / thought_number（`:70-79`） | 记录一步推理（无副作用） | `internal/agentic_rag/tool_think.go:31,70-79` |
+| `todo_write` | task / steps[]（`:57-66`） | 回显任务清单，模型在对话上下文自行维护 | `internal/agentic_rag/tool_todo_write.go:32,57-66` |
+| `grep_chunks` | query（单个 POSIX 正则）+ intent + doc_scope（`:63-72`） | 命中 chunks 的 XML + snippet 窗口 | `internal/agentic_rag/tool_grep_chunks.go:44,63-72` |
+| `search_bm25_chunks` | queries[] + intent + top_n（`:47-57`） | 纯 BM25 关键词排序命中 | `internal/agentic_rag/tool_search_bm25_chunks.go:35,47-57` |
+| `search_semantic_chunks` | queries[] + intent + similarity_threshold（`:48-59`） | 纯向量（词义）排序命中 | `internal/agentic_rag/tool_search_semantic_chunks.go:34,48-59` |
+| `list_chunks` | doc_id + anchor_chunk_ids[] + number_neighbors（`:56-69`） | 文档深读全文 chunk（corpus 断言的权威来源） | `internal/agentic_rag/tool_list_chunks.go:38,56-69` |
+| `run_javascript` | code（ES5.1 片段，`:55-56`） | console.log 输出（沙箱内算术/JSON 后处理） | `internal/agentic_rag/tool_run_javascript.go:34,55-56` |
+| `search_metadata` | filters[]{key,op,value} + logic（`:89-92`） | 匹配条件的 doc_ids（只选文档，不检索内容） | `internal/agentic_rag/tool_search_metadata.go:69,89-92` |
+| ledger（计量） | 各工具的原始输出文本 | doc / deep+shallow chunk / served 文档各项账本 | `internal/agentic_rag/agent.go:314-354,366-410,514-574,428-495,601-670` |
+| finalize（引用组稿） | 最终回答 + 已收集 evidence + ID handle | 确定性流式组稿 + 引用编号 | `internal/agentic_rag/agent.go:1722`；`internal/agentic_rag/citations.go:463,493`；`internal/service/agentic_reference.go:66` |
 
-**预算三件套**（agentic_rag_graph.go L1506-1522）：图级**无总时钟**（曾有 TotalBudgetS+30s 总限时会拦腰截断流式组稿，已移除）；靠 per-node 超时 + **节点访问预算**（一轮研究 = 3 visits；按 run steps 计数会多干 3 倍活才触发保护）+ `guard` 路由。预算耗尽 → `stop` 节点**报错并丢弃 state**（不拿半成品组稿，防 slots/draft 泄漏下游）。Eino `WithMaxRunSteps(limit*2+16)` 只是防接线错误的兜底。
+### 10.4 停止判定：不是决策矩阵，是循环上限
 
-### 10.4 routeSCA：记录优先于 verdict 的决策矩阵
+**结论：routeSCA / verdict / gaps / UnresolvedSlots 的多维决策完全消失。新版只有五个停止条件，不再有「记录优先于 verdict」的裁决层。**
 
-是否再来一轮由**记录**决定，reviewer 的 verdict 只是一票——reviewer 只能评判它读到的段落，slot 表才是框架自己的账（2026-09-15 实测：ended with unresolved=0 但答案少 6 个成员，所以空表也不是完备性证明）。
-
-|                                      | 本轮还在涨证据（LastRoundNew > 0）          | 停滞（grew = 0）                                |
-| ------------------------------------ | ---------------------------------- | ------------------------------------------- |
-| **还有活干**（unresolved slots ∪ gaps 非空） | **再来一轮**——即使 reviewer 说 SUFFICIENT | reviewer 裁决：INSUFFICIENT 且有具体 gap → 再来；否则关闭 |
-| **没活了**                              | 关闭 → formalize_answer              | 关闭 → formalize_answer                       |
-
-同一张矩阵的决策树形态（「是」路只有两条：有活且在涨、有活且停滞但 reviewer 拿着具体 gap 主张再来）：
+1. **模型自然停**：模型不再调工具即结束循环，随后确定性收尾（`internal/agentic_rag/agent.go:1007-1013`）；
+2. **MaxIterations**：默认 120 次迭代上限（`internal/agentic_rag/agent.go:154,159-168,897`）；
+3. **预算**：15min 墙钟 + 500k token（`internal/service/agentic_pipeline.go:43,77`），按轮边界检查（`agent.go:1144`）；
+4. **预探针整轮跳过**：循环前先用编译证据探针，模型能直接答就跳过整个 ReAct 循环（`internal/agentic_rag/agent.go:783-828`、`internal/agentic_rag/compiled_evidence.go:607`）；
+5. **prompt 停止条件**：提示词明说「检索步骤完成、证据能回答问题、新读取不再改变答案就停」（`conf/agentic_rag.yaml:44`）。
 
 ```mermaid
 flowchart TD
-    S["sca 产出<br/>verdict + gaps + UnresolvedSlots + LastRoundNew"] --> W{"还有活干？<br/>unresolved slots 并 gaps 非空"}
-    W -->|"否：账本清零"| C1["关闭 → formalize_answer"]
-    W -->|"是"| L{"本轮还在涨证据？<br/>LastRoundNew > 0"}
-    L -->|"是：还在学"| R1["再来一轮<br/>即使 reviewer 说 SUFFICIENT"]
-    L -->|"否：停滞 grew=0"| V{"reviewer 裁决"}
-    V -->|"INSUFFICIENT 且有具体 gap"| R2["再来一轮"]
-    V -->|"否则（含 UNKNOWN）"| C2["关闭 → formalize_answer"]
+    S["进入 ReAct 循环"] --> T["模型思考 / 调工具"]
+    T --> Q{"模型还调工具？"}
+    Q -->|"否"| F["自然停止 → finalize"]
+    Q -->|"是"| L{"到 MaxIterations<br/>或预算耗尽？"}
+    L -->|"是"| F
+    L -->|"否"| T
+    P["循环前预探针<br/>编译证据已能回答"] -->|"直接答"| F
 ```
-
-三个特判：
-
-- **NoProgress**：sca 对选中的 view 做 hash，与上次 review 相同即置位——「同样视图看两遍，再多轮也不改变结论」（2026-09-14 实测教训，L958-984）；
-- **枚举特判**（L1633-1644）：planner 声明的枚举型问题（Coverage.Ok）硬限 2 轮——三国/关羽实测第 2 轮 11→14 个成员、第 3 轮 +0 chunks 纯浪费；
-- **UNKNOWN 不是判断**：只有记录能要求新一轮。
 
 ### 10.5 两个配套机制
 
-**Slots 账本**（`runtime/action_session.go:63+`）：每个未知实体一个 slot，工具结果以 `ToolOutcome/ApplyPatch` 回填。三条纪律：
+**结论：Slots 账本被三个「只计量、不裁决」的 ledger 取代；CompiledExpander 从 harness 接线改为编译证据优先（compiled-evidence-first）的 serve 路径。**
 
-1. slot 的 Candidate 文本**不透明**——不许拆分/计数/数值比较；类型化（`slots.Value`）才允许 merge，未类型化不合并而非猜测解析；
-2. 对比落败的 claim 记进 `Alternates` 而非丢弃——框架不裁决真相，但不扔掉另一说；
-3. slot 表 + SCA gaps 的并集就是 routeSCA 的「活」——研究环唯一客观的继续依据。
+**Slots → 三个 Ledger**（均在 `internal/agentic_rag/agent.go`）：旧版 slot 表承担「框架自己的账 + 继续依据」，新版拆成纯计量账本，**只记录事实、不判断是否继续**（继续/停止交给循环上限，见 10.4）：
+
+| 账本 | 记什么 | 源码 |
+| ---- | ------ | ---- |
+| `docIDLedger` | 深读过的文档 ID（locate-only 工具不计入） | `internal/agentic_rag/agent.go:314-354` |
+| `chunkReadLedger` | deep/shallow 读取的 chunk **数量与 ID**——回答所需段落到底有没有进过上下文 | `internal/agentic_rag/agent.go:366-410,514-574` |
+| `servedLedger` | 每个文档被哪些**不同查询**返回过（同一 query 重复不计） | `internal/agentic_rag/agent.go:428-495` |
+
+统一入口是 `instrumentedTool`：包住每个工具调用，成功后用 `retrievalaccount.AccountToolOutput` 分类并回填三个账本（`internal/agentic_rag/agent.go:601-670`）。**账本只计量不裁决**：例如「读过的 chunk 是否关键」留给审计者判断，账本本身不下结论（`agent.go:374-379`）。
 
 ```mermaid
 flowchart TD
-    TOOL["rag_agent 工具结果<br/>ToolOutcome"] --> PATCH["ApplyPatch 回填"]
-    PATCH --> SLOT["slot 表<br/>每个未知实体一个 Variable"]
-    SLOT --> D1["Candidate 文本不透明<br/>不拆分 / 不计数 / 不数值比较"]
-    SLOT --> D2["落败 claim 记入 Alternates<br/>不裁决真相，也不扔另一说"]
-    SLOT --> D3["类型化 slots.Value 才 merge<br/>未类型化不合并而非猜测解析"]
-    SLOT --> UNION["slots 并 gaps 的并集"]
-    UNION --> RS["routeSCA<br/>研究环唯一客观的继续依据"]
+    T["instrumentedTool 包装工具调用"] --> A["AccountToolOutput 分类输出"]
+    A --> L1["docIDLedger<br/>深读文档 ID"]
+    A --> L2["chunkReadLedger<br/>deep / shallow chunk 数 + ID"]
+    A --> L3["servedLedger<br/>文档 ← 不同查询"]
+    L1 --> M["只计量<br/>不裁决继续 / 停止"]
+    L2 --> M
+    L3 --> M
+    M --> S["继续 / 停止由循环上限决定（见 10.4）"]
 ```
 
-**CompiledExpander**（写读交汇点，`runtime/tool_compiled_expansion.go`，镜像 Python `use_compiled=True → _expand_with_compiled`，harness.go:162-175 接线）：`search_chunks` 命中普通 chunk 后，用**问题向量**查编译产物行（`compile_kwd ∈ {tree, wiki_page, artifact_page, essence}`、`knowledge_graph_kwd ∈ {entity, relation}`、`available_int=1`）；命中的产物行带 `source_chunk_ids` → 把指向的**原始 chunk** 拉进证据集。编译产物是导航索引，证据仍是原文（保引用可溯）。Dense 腿硬约束（L32-42 警告）：必须命名传参 `num_candidates=max(topN,256)`、`similarity=0.1`——位置参数写反会把 HNSW 候选列表压塌、**静默摧毁召回**。
+**CompiledExpander（写读交汇点）**：新版不再是 harness 里挂一个 `NewCompiledExpander`，而是**编译证据优先（compiled-evidence-first）**——先跑一次常规混合检索，再用 `source_chunk_ids` 谱系把「由这些 chunk 编译出的产物行」捞出来（`internal/agentic_rag/compiled_serve.go:137-157,288`）。接线点在 `internal/agentic_rag/helper.go:537`（locate 结果）与 `internal/agentic_rag/helper.go:708`（深读结果），**替换旧版 `harness.go:162-175`**。编译产物（claim / entity / 树摘要）自带逐字证据，模型可直接据其作答而不必读原始 chunk；`RAGFLOW_COMPILED_SERVE` 控制 serve 路径（off/only/first，`internal/common/environments.go:579-596`），循环前探针见 `internal/agentic_rag/compiled_evidence.go:607`。
 
 ```mermaid
 sequenceDiagram
-    participant AG as rag_agent
-    participant SC as search_chunks
-    participant CE as CompiledExpander
-    participant IDX as 索引（available_int=1）
+    participant AG as ChatModelAgent
+    participant SC as locate 工具
+    participant CS as compiled_serve
+    participant IDX as 索引（compile_kwd + source_chunk_ids）
     AG->>SC: 混合检索普通 chunk
     SC-->>AG: 命中 chunks
-    AG->>CE: 用问题向量查编译产物行
-    Note over CE: compile_kwd 属于 tree / wiki_page / artifact_page / essence
-    CE->>IDX: 向量查询产物行
-    IDX-->>CE: 命中行带 source_chunk_ids
-    CE-->>AG: 把指向的原始 chunk 拉进证据集
-    Note over AG,CE: 编译产物只是导航索引，证据仍是原文（引用可溯）
+    SC->>CS: tryFormatLocateCompiled（internal/agentic_rag/helper.go:537）
+    CS->>IDX: 按 source_chunk_ids 查编译产物行
+    IDX-->>CS: 命中行带 compile_kwd / source_chunk_ids
+    CS-->>AG: 编译产物（claim / 实体 / 摘要，自带逐字证据）
+    Note over AG,CS: 编译产物只是导航，证据仍可溯到原文 chunk
 ```
 
-### 10.6 端到端演算：一个三跳问题走两轮研究环（high 模式）
+### 10.6 端到端演算：一个三跳问题走完 ADK ReAct 循环
 
-问题：**「桃园结义三兄弟中，斩杀颜良的那位水淹了哪座城池？军师又是谁推荐的？」**（三跳：结义→斩颜良者→水淹之城；军师→推荐人）。追踪字段：`SearchRounds / LastRoundNew / UnresolvedSlots / Verdict / NoProgress`。
+问题：**「桃园结义三兄弟中，斩杀颜良的那位水淹了哪座城池？军师又是谁推荐的？」**（三跳：结义→斩颜良者→水淹之城；军师→推荐人）。追踪字段：`TemplateID / MaxIterations 余量 / 工具调用序列 / docIDLedger·chunkReadLedger·servedLedger 读数`。**不再有 SearchRounds / LastRoundNew / UnresolvedSlots / Verdict / NoProgress 这些旧字段**——停止由「模型不调工具 + 循环上限」决定（见 10.4）。
 
-| 步骤 | 节点                          | 输入 → 输出                   | 账本变化                                                     |
-| -- | --------------------------- | ------------------------- | -------------------------------------------------------- |
-| 1  | formalize_question（visit 1） | 问题 → 形式化 + slot 表         | slot1=斩颜良的结义兄弟；slot2=此人水淹的城池；slot3=军师的推荐人（Candidate=nil） |
-| 2  | planner + prefetch（visit 1） | 形式化问题 → Q1–Q4 子问题 + 各预取一轮 | 证据池垫底                                                    |
-| 3  | rag_agent 第 1 轮（3 visits）   | 子问题 → 工具循环检索 ×3           | slot1=关羽 ✓；slot2=樊城 ✓；slot3=徐庶（弱 0.4）；证据 +12             |
-| 4  | draft + sca 第 1 轮           | 草案「关羽水淹樊城；军师由徐庶推荐」 → 对账   | Verdict=INSUFFICIENT，gap=推荐人证据不足，UnresolvedSlots=1       |
-| 5  | routeSCA                    | 有活（1）∧ 在涨（+12）            | → 再来一轮                                                   |
-| 6  | query_rewrite（visit 1）      | gap → 定向重写                | 新查询「徐庶 荐 孔明」                                             |
-| 7  | rag_agent 第 2 轮（3 visits）   | 新查询 → 强证据「徐庶临行荐孔明」        | slot3=徐庶 ✓；新证据 +3，UnresolvedSlots=0                      |
-| 8  | draft + sca 第 2 轮           | 更新草案 → 再对账                | Verdict=SUFFICIENT，无 gaps                                |
-| 9  | routeSCA                    | 没活了                       | → 关闭                                                     |
-| 10 | formalize_answer（visit 1）   | slots + 证据 → 组稿           | 流式输出带引用的正式回答                                             |
+| 步骤 | 调用点 | 输入 → 输出 | 三本 ledger 读数 |
+| ---- | ------ | ----------- | ---------------- |
+| 1 | 选模板（`internal/service/agentic_pipeline.go:49,51-61`） | kwargs 无 `agent_mode` → 默认 ID=`smart-reasoning`，tools 8 个（`conf/agentic_rag.yaml:10-18`） | 三账全 0 |
+| 2 | 编译证据预探针（`internal/agentic_rag/agent.go:783-828`、`internal/agentic_rag/compiled_evidence.go:607`） | 先搜一次：无匹配 claim → 落入 ReAct 循环（命中则 `answerFromClaims` 整轮跳过，`internal/agentic_rag/agent.go:1598`） | 三账全 0（探针不进账本） |
+| 3 | 装配 ChatModelAgent（`internal/agentic_rag/agent.go:893-931`） | `Instruction=Template.Content`、`MaxIterations=120`（`internal/agentic_rag/agent.go:154`）、Tools=模板清单 | `MaxIterations` 余量 120 |
+| 4 | Runner 迭代 1（`internal/agentic_rag/agent.go:965`、`internal/agentic_rag/run_session.go:108-115`） | `think` 拆三跳 → `grep_chunks("桃园结义｜斩颜良")` → `list_chunks` 深读 → "关羽=斩颜良者" ✓；`search_semantic_chunks("水淹七军 樊城")` → "樊城" ✓；`search_semantic_chunks("推荐 诸葛亮")` → 徐庶候选（弱） | `docIDLedger=3`；`chunkReadLedger deep=6 / shallow=0`（`internal/agentic_rag/agent.go:366-410,514-574`）；`servedLedger=3 条查询`（`internal/agentic_rag/agent.go:428-495`） |
+| 5 | Runner 迭代 2（`internal/agentic_rag/agent.go:965`） | `grep_chunks("徐庶 荐 孔明")` → 强证据「徐庶临行荐孔明」 → `list_chunks` 深读确认 ✓ | `docIDLedger=4`；`chunkReadLedger deep=8`；`servedLedger=4 条查询` |
+| 6 | consumeAgentEvents（`internal/agentic_rag/agent.go:1085-1267`） | 模型本轮不再发起工具调用 → ReAct 自然终止、确定性收尾（`internal/agentic_rag/agent.go:1007-1013`） | 读数冻结，不再变化 |
+| 7 | finalizeAnswer（`internal/agentic_rag/agent.go:1722`） | 组稿：工具打印的 `ref` 转成 `[ID:n]` 编号引用（`conf/agentic_rag.yaml:48`） | 三账作为审计快照保留 |
 
 ```mermaid
 flowchart LR
-    R1["第 1 轮研究（3 visits）<br/>证据 +12，unresolved=1<br/>sca：INSUFFICIENT + gap 推荐人证据不足"] -->|"routeSCA：有活 ∧ 在涨"| RW["query_rewrite（1 visit）<br/>「徐庶 荐 孔明」"]
-    RW --> R2["第 2 轮研究（3 visits）<br/>证据 +3，unresolved=0<br/>sca：SUFFICIENT"]
-    R2 -->|"routeSCA：没活了 → 关闭"| A["formalize_answer（1 visit）<br/>流式组稿 + 引用"]
+    T["选模板 smart-reasoning<br/>MaxIterations=120 / 15min / 500k"] --> P["编译证据预探针<br/>无匹配 claim → 入环"]
+    P --> I1["迭代 1<br/>think → grep_chunks → list_chunks<br/>semantic_chunks ×2"]
+    I1 -->|"docIDLedger=3 · deep=6 · served=3"| I2["迭代 2<br/>grep_chunks 徐庶荐孔明<br/>→ list_chunks 深读确认"]
+    I2 -->|"无新工具调用"| E["consumeAgentEvents<br/>ReAct 自然终止"]
+    E --> F["finalizeAnswer<br/>流式组稿 + 引用编号"]
 ```
 
-**访问预算对账**：1(formalize) + 1(planner) + 1(prefetch) + 3×2(两轮研究) + 1(rewrite) + 1(answer) = **10 visits**。若中途预算耗尽：guard → stop → 报错，state 清空返回。
+**预算对账**：预探针 1 次搜索 + 2 轮 ReAct 迭代，消耗迭代 2/120，**余量 118**；15min 墙钟与 500k token 均未触顶（`internal/agentic_rag/agent.go:154`、`internal/service/agentic_pipeline.go:43,77`）。三本账只回答「读过什么、服务过什么」，**不参与继续/停止裁决**。
 
-**反面演算**（体现「记录优先于 verdict」）：
+**反面演算**（新机制如何收敛）：
 
-- 若第 2 轮后 reviewer 说 SUFFICIENT 但 slot 表仍有 unresolved → **再来一轮**（work left ∧ still learning，L1004-1006）；
-- 若第 2 轮一条新证据都没捞到（grew=0）且 verdict 是 UNKNOWN → 关闭（stalled 且无人主张再来）。
+- 若预探针的编译 claim 已覆盖三跳 → `answerFromClaims` 直接作答，工具调用计数为 0（`internal/agentic_rag/agent.go:783-828,1598`）——**整轮跳过**，不是旧版「低档位直搜」；
+- 若模型反复读同一批 chunk 不产新证据 → 没有 verdict / NoProgress 判定；收敛靠 `MaxIterations` 上限（`internal/agentic_rag/agent.go:154`）、prompt 的「新读取不再改变答案即停」（`conf/agentic_rag.yaml:44`）与 15min/500k 硬预算。
 
 ### 10.7 本讲小结
 
-**一句话**：Agentic RAG = 形式化建账（slot 表）→ 规划预取 → 多轮「检索-草稿-对账」研究环 → 账本清零才组稿。检索是工具（hybrid/vector/bm25/grep 四条腿），LLM 只做两件事：**决定搜什么、判断证据够不够**。
+**一句话**：新版 Agentic RAG = **单 ADK Agent + YAML 模板驱动** → 编译证据预探针 → ReAct 循环里模型自主调工具 → 三本 ledger **只计量、不裁决** → 模型不调工具即自然停并确定性组稿。LLM 负责**决定搜什么、判断证据够不够**，账本只回答「读过什么、服务过什么」。
 
-想深入按顺序读三个文件：`agentic_rag_graph.go`（图编排）→ `runtime/action_session.go`（slot 账本）→ `runtime/tool_executor.go`（检索工具落地）。
+想深入按顺序读三个文件：`internal/agentic_rag/agent.go`（ADK 装配 + ReAct 循环 + 三本 ledger + finalize）、`internal/agentic_rag/config.go`（YAML 模板解析与按 ID 选模板）、`internal/agentic_rag/compiled_evidence.go`（编译证据预探针与整轮跳过）。
 
 ## 第十一讲：知识编译全流程精讲
 
@@ -1648,7 +1702,7 @@ flowchart TD
 
 ### 11.6 与 Agentic RAG 的交汇
 
-读侧消费入口是 CompiledExpander（第十讲 10.5）：`search_chunks` 命中普通 chunk 后，用问题向量查编译产物行，命中行带 `source_chunk_ids` → 把原始 chunk 拉进证据集。**写侧的每次编译，都在为读侧的多轮研究环预置导航索引**——编译产物是导航，证据仍是原文。
+读侧消费入口是编译证据优先路径（第十讲 10.5）：先跑混合检索命中普通 chunk，再按 `source_chunk_ids` 谱系把编译产物行挂回证据集。**写侧的每次编译，都在为读侧的 ReAct 循环预置可作答的编译证据**——编译产物自带逐字证据，证据仍可溯到原文。
 
 ```mermaid
 flowchart TD
@@ -1659,7 +1713,7 @@ flowchart TD
     subgraph R["读侧：每次检索（第十讲）"]
         B1["search_chunks 命中普通 chunk"] --> B2["CompiledExpander<br/>用问题向量查编译产物行"]
         B2 --> B3["命中行带 source_chunk_ids<br/>把指向的原始 chunk 拉进证据集"]
-        B3 --> B4["Agentic RAG 证据池 → 多轮研究环"]
+        B3 --> B4["Agentic RAG 证据池 → ReAct 循环"]
     end
     A3 -->|"产物行检索可见：只是导航索引"| B2
     B4 -.->|"组稿引用仍指向原始 chunk，可溯"| A1
@@ -1816,7 +1870,7 @@ general（naive）模板核心参数（节选自 `ingestion_pipeline_general.jso
 
 ### 12.5 Agentic RAG 效果观察与模式选型
 
-第十讲已给四档模式的完整参数表（agentic/SCA/planner 扇出/session 轮次/snippet 数）；这里补**什么时候值得开**的实践观察：
+第十讲已给模板配置与预算上限表（`conf/agentic_rag.yaml:2-55`、`internal/agentic_rag/agent.go:154`、`internal/service/agentic_pipeline.go:43,77`）；这里补**什么时候值得开**的实践观察：
 
 **有明显优势的场景**：
 
@@ -1825,7 +1879,7 @@ general（naive）模板核心参数（节选自 `ingestion_pipeline_general.jso
 - **证据评估**：对检索结果做相关性判断，不足时触发重试，降低"检索到什么就答什么"的风险；
 - **高风险场景**：对操作类、安全类问题进入保守回答流程，不直接给出危险建议。
 
-**代价与选型**：迭代检索增加延迟和 token 消耗。简单明确的问题传统 RAG（Naive）或 Low 已足够；Medium 及以上针对**复杂、多跳、需综合多份文档**的问答（版本差异分析、多文档对比、复杂归因）。Ultra 与 High 的差异在路径重规划的灵活度。相关端到端演算见第十讲 10.6（三跳问题走两轮研究环）。
+**代价与选型**：ReAct 迭代增加延迟和 token 消耗，硬预算为 120 次迭代 / 15min / 500k（`internal/agentic_rag/agent.go:154`、`internal/service/agentic_pipeline.go:43,77`）。**复杂、多跳、需综合多份文档**的问答（版本差异分析、多文档对比、复杂归因）才值得进 agentic（reasoning level 5，其余档位留普通 pipeline，`internal/service/chat_pipeline.go:5711,5766`）；简单明确的问题用普通检索即可。进环前若编译证据预探针命中可直接作答、整轮跳过（`internal/agentic_rag/agent.go:783-828`）。相关端到端演算见第十讲 10.6（三跳问题走完 ADK ReAct 循环）。
 
 ### 12.6 关键参数速查总表
 
@@ -1940,16 +1994,16 @@ general（naive）模板核心参数（节选自 `ingestion_pipeline_general.jso
   
 29\. RAPTOR：文档顺序 watershed 聚类 + 递归摘要；一棵树同时服务细节/中观/全局三种粒度的问题。
   
-30\. Agentic RAG 五阶段图 + 研究环；一轮研究 = 3 次节点访问；预算耗尽报错不组半成品稿。
+30\. 新版 Agentic RAG = 单个 ADK Agent + YAML 模板驱动；默认 `smart-reasoning`，按 ID 精确解析，空/未知 ID 硬失败（`internal/agentic_rag/config.go:188-207`）。
   
-31\. routeSCA 四规则：work×learning 决定一切，reviewer 的 verdict 只是一票；NoProgress=视图 hash 不变即关闭。
+31\. 停止判定：模型不调工具即停 + MaxIterations=120（`internal/agentic_rag/agent.go:154`）+ 15min/500k 预算（`internal/service/agentic_pipeline.go:43,77`）+ 编译证据预探针命中整轮跳过（`internal/agentic_rag/agent.go:783-828`）+ prompt 停止条件（`conf/agentic_rag.yaml:44`）。
   
-32\. 枚举型问题硬限 2 轮（实测第 3 轮 +0 chunks）。
+32\. 三本 ledger 只计量不裁决：docIDLedger / chunkReadLedger / servedLedger（`internal/agentic_rag/agent.go:314-354,366-410,428-495`）。
 
-1. 交汇点 CompiledExpander：编译产物当导航索引，顺 source_chunk_ids 摸回原始证据。
-2. Agentic RAG 五阶段：formalize_question → [planner → prefetch] → (rag_agent → draft → sca)* 研究环 → formalize_answer；一轮研究 = 3 visits。
-3. routeSCA：work × learning 决定是否再来一轮，reviewer 的 verdict 只是一票；NoProgress = 视图 hash 不变即关闭；枚举型问题硬限 2 轮。
-4. low 档 = 无工具单次 direct_search（≈ 普通 RAG）；预算耗尽走 stop 报错并丢弃 state，不组半成品稿。
+1. 交汇点：编译证据优先（compiled-evidence-first），按 source_chunk_ids 谱系挂回原始证据（`internal/agentic_rag/compiled_serve.go:137-157,288`）。
+2. Agentic RAG 架构：adk.ChatModelAgent + adk.Runner 驱动 ReAct 循环，不再有手写五阶段图（`internal/agentic_rag/agent.go:893-931`、`internal/agentic_rag/run_session.go:108-115`）。
+3. 停止判定：模型不再调工具即自然终止（`internal/agentic_rag/agent.go:1007-1013`）；硬上限 120 iterations / 15min / 500k；预探针命中直接作答可整轮跳过。
+4. 模板即配置：模板结构 = id/name/description/temperature/tools/content（`internal/agentic_rag/config.go:42-56`），默认 ID `smart-reasoning`（`internal/service/agentic_pipeline.go:49`）。
 5. 知识编译两层：文档级 Compiler（四变体，模板 kind 推导）+ 数据集级 Consumer（Option E：MySQL 事实源，NATS 只唤醒）；available_int 两段式衔接。
 6. wiki 四阶段 MAP→REDUCE→PLAN→REFINE：MAP 写 per-chunk 不可变缓存（唯一断点恢复点），REDUCE 纯代码归并不调 LLM，REFINE 后批量 embedding + CosineDecider 判重（过线 UPDATE/不过线 INSERT）。
 7. RAPTOR 一棵树服务三种粒度（细节/中观/全局）；tree_order = level-0 簇的平均 chunk 数；Go 移植全在内存，不写 ES 中转。
@@ -1973,4 +2027,4 @@ general（naive）模板核心参数（节选自 `ingestion_pipeline_general.jso
 | 知识编译调度     | `internal/ingestion/knowledge_compile/{event,scheduler,consumer,writer}.go`                                                                                                                                                                      |
 | 检索服务       | `internal/service/nlp/retrieval.go`                                                                                                                                                                                                              |
 | 检索引擎       | `internal/engine/{elasticsearch,infinity,serenedb,oceanbase}/*.go`                                                                                                                                                                               |
-| Agentic 检索 | `internal/rag/agentic-rag/{agentic_rag,agentic_rag_graph}.go`, `runtime/{action_session,tool_search,tool_executor,tool_compiled_expansion}.go`, `internal/agent/tool/{agentic_search,retrieval}.go`, `internal/agent/retrievalbridge/harness.go` |
+| Agentic 检索 | `internal/agentic_rag/{agent,config,override,compiled_evidence,compiled_serve,helper,run_session,citations,evidence_registry}.go`, `internal/agentic_rag/tool_{think,todo_write,grep_chunks,search_bm25_chunks,search_semantic_chunks,list_chunks,run_javascript,search_metadata}.go`（另有 graph_explore / doc_outline / navigate_tree / navigate_structure / web_search 工具，注册但不在默认清单）, `conf/agentic_rag.yaml`, `internal/service/agentic_pipeline.go` |

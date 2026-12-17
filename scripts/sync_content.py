@@ -42,7 +42,7 @@ DOCS = [
     ("agones.md", "agones", "2026-10-17", ["游戏与云原生"], ["Agones", "Kubernetes", "游戏服务器", "源码"]),
     ("open-match.md", "open-match", "2026-10-17", ["游戏与云原生"], ["Open Match", "匹配", "源码"]),
     ("agent/opencoze-agent.md", "opencoze-agent", "2026-10-17", ["RAG 与 Agent"], ["OpenCoze", "Agent", "Eino", "源码"]),
-    ("agent/ingestion-deep-dive.md", "ragflow-ingestion", "2026-09-30", ["RAG"], ["RAGFlow", "RAG", "源码"]),
+    ("agent/ingestion-deep-dive.md", "ragflow-ingestion", "2026-12-17", ["RAG"], ["RAGFlow", "RAG", "源码"]),
     ("agent/rag.md", "rag", "2026-09-30", ["RAG"], ["RAG", "OpenCoze"]),
     ("agent/rrf.md", "rrf", "2026-09-30", ["RAG"], ["RRF", "检索"]),
     ("java-io.md", "java-io", "2026-10-19", ["Java"], ["IO", "NIO", "源码"]),

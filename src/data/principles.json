@@ -4040,16 +4040,16 @@
   "c": "RAG"
  },
  {
-  "q": "Agentic RAG 的四档模式和五阶段图？",
-  "a": "四档 low/medium/high/ultra（SCA 轮数 0/3/3/5，每查询 snippet –/6/8/10，ultra 多 graph_explore）；五阶段图 formalize_question → [planner → prefetch] → (rag_agent → draft → sca)* 研究环 → formalize_answer，一轮研究 = 3 次节点访问",
+  "q": "新版 Agentic RAG 的架构是什么？",
+  "a": "单个 ADK ChatModelAgent + Runner 驱动 ReAct 循环：模板按 ID 精确解析（默认 smart-reasoning，空/未知 id 硬失败），三本 ledger 只计量不裁决（internal/agentic_rag/agent.go:893-931、conf/agentic_rag.yaml:2、internal/agentic_rag/config.go:188-207、internal/agentic_rag/agent.go:601-670）",
   "d": "第九、十讲",
   "s": "ragflow-ingestion",
   "t": "RAGFlow Go Ingestion 链路深度学习笔记",
   "c": "RAG"
  },
  {
-  "q": "routeSCA 靠什么决定要不要再来一轮？",
-  "a": "由记录决定：unresolved slots ∪ gaps 非空 ∧ LastRoundNew>0 就来一轮——即使 reviewer 说 SUFFICIENT（verdict 只是一票）；NoProgress（选中视图 hash 不变）则关闭；枚举型问题硬限 2 轮",
+  "q": "停止判定怎么做？",
+  "a": "五条：模型不再调工具即停（internal/agentic_rag/agent.go:1007-1013）→ MaxIterations=120（internal/agentic_rag/agent.go:154）→ 15min/500k 预算（internal/service/agentic_pipeline.go:43,77）→ 编译证据预探针命中直接答、整轮跳过（internal/agentic_rag/agent.go:783-828、internal/agentic_rag/compiled_evidence.go:607）→ prompt 停止条件（conf/agentic_rag.yaml:44）",
   "d": "第九、十讲",
   "s": "ragflow-ingestion",
   "t": "RAGFlow Go Ingestion 链路深度学习笔记",
